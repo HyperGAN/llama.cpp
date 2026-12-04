@@ -220,6 +220,25 @@ public:
     const bool     attn_temp_pow;
 };
 
+// HyperGAN: per-token particle-slider strengths, filled from the thinking /
+// response phase of the sequence each token in the ubatch belongs to
+class llm_graph_input_particle_strength : public llm_graph_input_i {
+public:
+    llm_graph_input_particle_strength(float strength_thinking, float strength_response, const uint8_t * seq_thinking)
+        : strength_thinking(strength_thinking), strength_response(strength_response), seq_thinking(seq_thinking) {}
+    virtual ~llm_graph_input_particle_strength() = default;
+
+    void set_input(const llama_ubatch * ubatch) override;
+
+    bool can_reuse(const llm_graph_params & params) override;
+
+    ggml_tensor * t = nullptr; // F32 [1, n_tokens]
+
+    const float    strength_thinking;
+    const float    strength_response;
+    const uint8_t * seq_thinking; // per-seq phase (1 = thinking, 0 = response), owned by llama_context; nullptr = all thinking
+};
+
 class llm_graph_input_pos_bucket : public llm_graph_input_i {
 public:
     llm_graph_input_pos_bucket(const llama_hparams & hparams) : hparams(hparams) {}
@@ -892,6 +911,8 @@ struct llm_graph_params {
     const llama_cross            * cross;
     const llama_moe_cache        * moe_cache;
 
+    const uint8_t * particle_slider_seq_thinking = nullptr; // HyperGAN: per-seq particle-slider phase array owned by llama_context (1 = thinking, 0 = response)
+
     ggml_tensor * layer_inp_dev = nullptr; // own layer input device buffer (write)
     ggml_tensor * layer_inp_src = nullptr; // ctx_other's layer input device buffer (read)
     ggml_tensor * h_nextn_dev   = nullptr; // own h_nextn device buffer (write)
@@ -1169,6 +1190,8 @@ struct llm_graph_context {
     const llama_cross            * cross;
     const llama_moe_cache        * moe_cache;
 
+    const uint8_t * particle_slider_seq_thinking = nullptr; // HyperGAN: see llm_graph_params
+
     const llama_hadamard * hdmd;
 
     ggml_tensor * layer_inp_dev;
@@ -1339,6 +1362,9 @@ struct llm_graph_context {
     ggml_tensor * build_inp_embd_state(llm_graph_input_embd_h * inp, int64_t n_embd_state) const;
 
     ggml_tensor * build_inp_pos() const;
+
+    // HyperGAN: per-token particle-slider strengths for a thinking/response split
+    ggml_tensor * build_inp_particle_strength() const;
 
     // applies the RoPE of layer il, cur is returned as is if the layer has none
     ggml_tensor * build_rope(ggml_tensor * cur, ggml_tensor * pos, int il) const;

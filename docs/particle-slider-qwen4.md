@@ -69,6 +69,9 @@ llama-server -m Qwen4-35B-A3B-UD-Q4_K_M.gguf \
 - `--particle-slider <file>`: GGUF sidecar to load with the model.
 - `--particle-slider-strength <f>`: server-wide strength (common default
   1.25, kvothe's native strength). `0` = base-exact.
+- `--particle-slider-thinking-strength <f>`: thinking-phase strength for
+  the split described below. Unset (the default) it resolves to
+  `--particle-slider-strength`, which is exactly the pre-split behavior.
 
 The flags are common args, so `llama-cli` and the other common-based tools
 accept them too. The slider tensors are allocated on the target layer's
@@ -76,14 +79,10 @@ device buffer type, so the delta math runs where the attention runs.
 
 ### Not in this build
 
-- **Per-request strength.** The strength is a context parameter baked into
-  the graph as a scalar. Per-request strengths (as in the TokenSpeed fork)
-  would need a per-row strength graph input resolved from slot sampling
-  params at graph-build time.
-- **Thinking-strength split.** TokenSpeed carries the two-strength design
-  (response vs thinking segment, tracked from the token stream). Here it
-  would need the same per-row strength input plus think-state tracking in
-  the server; the graph helper itself is strength-agnostic.
+- **Per-request strength.** Strengths are context parameters. The split
+  below introduces a per-token strength graph input, so per-request
+  strengths (as in the TokenSpeed fork) would now "only" need the input
+  resolved from slot sampling params instead of sequence phase.
 - **Other layers / architectures.** The loader is generic, but the graph
   hook exists only in the `qwen4exp` builder, at the layer recorded in the
   sidecar. Sliders trained for other layers of Qwen4 work by changing the
@@ -99,6 +98,9 @@ device buffer type, so the delta math runs where the attention runs.
 | Load hook | `src/llama.cpp` (after `load_tensors`, when a path is set) |
 | Context plumbing | `src/llama-cparams.h`, `src/llama-context.cpp` |
 | Graph hook | `src/models/qwen4exp.cpp` (`build_particle_slider_delta` + four call sites in `build_layer_attn`) |
+| Split graph input | `src/llama-graph.{h,cpp}` (`llm_graph_input_particle_strength`, `build_inp_particle_strength`) |
+| Phase state + API | `src/llama-context.{h,cpp}` (`llama_context::particle_slider_phase`), `include/llama.h` (`llama_particle_slider_set_seq_thinking`) |
+| Server phase tracking | `tools/server/server-context.cpp` (initial phase at slot launch, flip in `process_token`) |
 | CLI/server surface | `common/arg.cpp`, `common/common.{h,cpp}` |
 | Converter | `convert_particle_slider_to_gguf.py` |
 
@@ -176,3 +178,79 @@ with dose is only whether the trajectory stays stable. Note the chat
 probe is short (~250-380 tokens); the 512-token raw probe is the
 binding constraint, and 1.0 passing the short chat probe does not
 make it safe for long generations.
+
+## Thinking/response strength split (2026-12-04)
+
+`--particle-slider-strength` is the **response** (non-thinking) strength;
+`--particle-slider-thinking-strength` is the **thinking** strength. Unset,
+the thinking strength resolves to the response strength and the build
+behaves exactly as before (same scalar graph). With a split configured,
+the representation is TokenSpeed's, proven there as case (c):
+
+- Every sequence carries a phase, held by the context
+  (`llama_context::particle_slider_phase`, set through
+  `llama_particle_slider_set_seq_thinking()`). A sequence starts in the
+  **thinking** phase; the phase applies to all positions processed while
+  the sequence is in it, prefill included.
+- The server sets the initial phase at slot launch: chat-style requests
+  (`/v1/chat/completions`, `/v1/responses`) start thinking; raw
+  completions are set to the response phase, so all their positions use
+  the response strength. When a generated token is the think-end token
+  (`</think>`, a single vocab token - id 248069 here), `process_token`
+  flips the sequence to the response phase, on both the target and the
+  draft context. The flip is one-way: a second think block in the same
+  sequence (agentic tool loops) runs at the response strength. That is
+  v1, matching TokenSpeed.
+- In the graph, the scalar `ggml_scale` is replaced by a per-token graph
+  input (`llm_graph_input_particle_strength`, F32 `[1, n_tokens]`, the
+  `llm_graph_input_embd::scale_rows` idiom): `set_input` fills each
+  token's strength from its sequence's phase, and the four branches
+  multiply their delta by it. A phase strength of exactly 0 contributes
+  an exact zero delta for those positions. When the two strengths are
+  equal, the input is not built at all and the original scalar path runs
+  unchanged.
+
+### Validation (side port, stock Qwen4 + kvothe, MTP on unless noted)
+
+Reference captures are the pre-split build's (the dose search above);
+the long probe is a chat completion of the steam-locomotive prompt
+(t=0.8, seed 42, 4000 max tokens). Repetition is reported with the
+house 60-char shingle grid **and** a period-aware check (longest
+repeated substring of the back half, with count and period), because
+the grid is blind to ~230-char-period repetition: calibration on known
+captures gives LRS 18 (base raw), 466 x2 @ period 724 (0.5 raw -
+natural boilerplate, grid-clean), 592 x2 @ period 592 (0.6875 raw).
+
+| case | result |
+|---|---|
+| (a) thinking = response = 0.6875 | raw **and** chat byte-identical to the pre-split build's captures - the split is inert when equal |
+| (b) thinking 0 / response 0.6875 | thinking segment **byte-identical to base**, response diverges, answer correct; raw probe byte-identical to the global-0.6875 capture (raw = response phase throughout) |
+| (c) thinking 0.6875 / response 0 | thinking steers (diverges from base at char 89), closes, answer correct; raw probe byte-identical to base. Forced-prefix proof below |
+| (d) thinking 1.25 / response 0.6875 | raw probe byte-identical to the 0.6875 capture, but the long probe **still collapses**: reasoning runs the full 4000 tokens (12,292 chars, no content), coherent for thousands of chars, then degrades into a `, the` attractor (shingle hit; LRS 3071 @ period 3075). The global-1.25 control also loops (reasoning LRS 135 @ period 216, shingle hit) though it eventually emits content. **Hot thinking does not survive on long horizons even with a stable response dose - the instability lives in the thinking phase itself** |
+| (e) speed | raw-probe decode 59.3-70.5 tok/s across all configs, tensor-path runs at the top of the band (70.4-70.5) vs 70.1 for the scalar path - no split cost (single runs, seat live on the same GPU) |
+
+Two methodological findings from the proof runs (artifacts in
+`/srv/scratch/phaseb/split/`):
+
+- **(b) needs matched sampling conditions.** The first matrix run
+  compared case (b) at t=0.8 with MTP on against the strength-0 capture
+  and saw the thinking diverge at char 49. That was not a phase leak:
+  speculative sampling consumes the sampler RNG on draft-accept
+  decisions, and the draft trajectory differs between "no slider
+  anywhere" and "slider loaded, thinking strength 0", decorrelating
+  the stream. Under matched conditions the identity is exact: spec off
+  at t=0.8 and t=0, and spec on (seat mode) at t=0, chat-first - all
+  byte-identical thinking, diverging content.
+- **Forced-prefix proof for (c).** Feeding case (c)'s own think block
+  plus the start of its answer back as a raw completion (response
+  phase, strength 0) on the split build reproduces the both-strengths-0
+  build's continuation **byte-for-byte over 200 tokens** when run as a
+  fresh server's first request - response positions receive exactly
+  zero delta with a slider loaded. Run after other requests on the
+  same slot, the continuation wobbles at the near-tie level in *both*
+  the zero and the split configuration (a llama-server slot-history
+  effect on this synthetic prefix, present with no slider at all), so
+  the proof is stated under matched conditions.
+
+The seat on :8300 was not touched; it still runs the pre-split build at
+a global 0.6875.

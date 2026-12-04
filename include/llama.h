@@ -405,6 +405,7 @@ extern "C" {
         uint32_t yarn_orig_ctx;    // YaRN original context size
 
         float    particle_slider_strength; // [HyperGAN] strength of the model's particle slider (0 = skipped, base-exact)
+        float    particle_slider_thinking_strength; // [HyperGAN] thinking-phase strength of the particle slider; negative = unset (defaults to particle_slider_strength, i.e. no split)
 
         ggml_backend_sched_eval_callback cb_eval;
         void * cb_eval_user_data;
@@ -1136,6 +1137,18 @@ extern "C" {
     // Set whether to use causal attention or not
     // If set to true, the model will only attend to the past tokens
     LLAMA_API void llama_set_causal_attn(struct llama_context * ctx, bool causal_attn);
+
+    // [HyperGAN] Set the particle-slider phase of a sequence: thinking (true) or
+    // response (false). Only meaningful when a particle slider is loaded and a
+    // thinking/response strength split is configured (see
+    // llama_context_params::particle_slider_thinking_strength). Positions of the
+    // sequence processed while it is in the thinking phase use the thinking
+    // strength; positions in the response phase use the (response) strength.
+    // A sequence starts in the thinking phase; the server flips a sequence to
+    // the response phase when it generates the think-end token (</think>), and
+    // keeps raw (non-chat) sequences in the response phase from the start.
+    // No-op when seq_id is out of range.
+    LLAMA_API void llama_particle_slider_set_seq_thinking(struct llama_context * ctx, llama_seq_id seq_id, bool thinking);
 
     // Returns whether the context is currently using causal attention
     LLAMA_API bool llama_get_causal_attn(const struct llama_context * ctx);

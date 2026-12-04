@@ -57,6 +57,7 @@ struct llama_cparams {
     bool moe_random_routing; // benchmark only: random expert ids in the MoE GEMMs
 
     float particle_slider_strength = 0.0f; // HyperGAN: strength of the loaded particle slider (0 = skip, base-exact)
+    float particle_slider_thinking_strength = 0.0f; // HyperGAN: thinking-phase strength; resolved at context creation (== particle_slider_strength unless a split was requested)
 
     size_t moe_cache_size;
     float  moe_cache_cpu_share;

@@ -1062,6 +1062,11 @@ public:
     mtmd_helper_init_opt init_opt = mtmd_helper_init_opt_default();
     const llama_vocab * vocab = nullptr;
 
+    // HyperGAN: particle-slider think-end token (</think>), resolved lazily from
+    // the vocab; a sequence generating it flips to the response phase
+    llama_token particle_think_end       = LLAMA_TOKEN_NULL;
+    bool        particle_think_end_tried = false;
+
     // prompt of the "asr" chat template, for live ASR
     llama_tokens asr_prompt;
 
@@ -2097,6 +2102,15 @@ private:
 
         slot.task = std::make_unique<const server_task>(std::move(task));
 
+        // HyperGAN: particle-slider initial phase — chat-style requests start in
+        // the thinking phase (the whole prompt is processed in it); raw
+        // completions stay in the response phase for all their positions
+        {
+            const auto res_type = slot.task->params.res_type;
+            const bool thinking = res_type == TASK_RESPONSE_TYPE_OAI_CHAT || res_type == TASK_RESPONSE_TYPE_OAI_RESP;
+            particle_slider_set_phase(slot, thinking);
+        }
+
         if (slot.task->type == SERVER_TASK_TYPE_TTS) {
             slot.state = SLOT_STATE_PROCESSING_PROMPT;
         } else {
@@ -2134,10 +2148,42 @@ private:
         return true;
     }
 
+    // HyperGAN: resolve the think-end token (</think>) from the vocab, once; it
+    // must tokenize to exactly one token for the phase flip to be well-defined
+    llama_token get_particle_think_end() {
+        if (!particle_think_end_tried) {
+            particle_think_end_tried = true;
+            if (vocab != nullptr) {
+                const auto toks = common_tokenize(vocab, "</think>", false, true);
+                if (toks.size() == 1) {
+                    particle_think_end = toks[0];
+                }
+            }
+        }
+        return particle_think_end;
+    }
+
+    // HyperGAN: set the particle-slider phase of a slot's sequence on the target
+    // context and on the draft context (the draft runs the same trunk graphs)
+    void particle_slider_set_phase(server_slot & slot, bool thinking) {
+        if (slot.ctx_tgt != nullptr) {
+            llama_particle_slider_set_seq_thinking(slot.ctx_tgt, slot.id, thinking);
+        }
+        if (slot.ctx_dft != nullptr) {
+            llama_particle_slider_set_seq_thinking(slot.ctx_dft, slot.id, thinking);
+        }
+    }
+
     bool process_token(completion_token_output & result, server_slot & slot) {
         // remember which tokens were sampled - used for repetition penalties during sampling
         const std::string token_str = result.text_to_send;
         slot.sampled = result.tok;
+
+        // HyperGAN: generating the think-end token flips the sequence to the
+        // response phase for all positions processed from here on
+        if (result.tok == get_particle_think_end()) {
+            particle_slider_set_phase(slot, false);
+        }
 
         slot.generated.append(token_str, result.tok);
         if (slot.task->params.return_tokens) {

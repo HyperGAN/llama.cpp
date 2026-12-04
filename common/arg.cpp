@@ -3000,6 +3000,15 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ));
     add_opt(common_arg(
+        {"--particle-slider-thinking-strength"}, "N",
+        "thinking-phase strength of the particle slider (default: same as --particle-slider-strength); "
+        "positions processed while a sequence is in its thinking phase (before it generates </think>) use this strength, "
+        "later positions and raw completions use --particle-slider-strength",
+        [](common_params & params, const std::string & value) {
+            params.particle_slider_thinking_strength = std::stof(value);
+        }
+    ));
+    add_opt(common_arg(
         {"--control-vector"}, "FNAME",
         "add a control vector\nnote: use comma-separated values to add multiple control vectors",
         [](common_params & params, const std::string & value) {

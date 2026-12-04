@@ -1065,11 +1065,29 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
         ggml_tensor *             cur,
         ggml_tensor *             inp_pos,
         int                       il) {
-    // HyperGAN: the particle slider applies at its trained layer only; strength 0
-    // skips the delta entirely, keeping the base graph bit-exact
-    const bool  use_slider      = model.particle_slider.loaded && il == model.particle_slider.layer &&
-                                  cparams.particle_slider_strength != 0.0f;
-    const float slider_strength = cparams.particle_slider_strength;
+    // HyperGAN: the particle slider applies at its trained layer only; a strength
+    // of 0 in both phases skips the delta entirely, keeping the base graph
+    // bit-exact. With a thinking/response split (thinking strength != response
+    // strength), the delta is scaled per token by a graph input filled from each
+    // token's sequence phase; without a split, the scalar path is used unchanged,
+    // so equal strengths reproduce the pre-split graph exactly
+    const float slider_strength          = cparams.particle_slider_strength;
+    const float slider_thinking_strength = cparams.particle_slider_thinking_strength;
+    const bool  slider_split             = slider_thinking_strength != slider_strength;
+    const bool  use_slider               = model.particle_slider.loaded && il == model.particle_slider.layer &&
+                                           (slider_strength != 0.0f || slider_thinking_strength != 0.0f);
+
+    ggml_tensor * slider_strength_t = nullptr;
+    if (use_slider && slider_split) {
+        slider_strength_t = build_inp_particle_strength();
+    }
+
+    auto slider_apply = [&](ggml_tensor * proj, ggml_tensor * delta) {
+        ggml_tensor * scaled = slider_strength_t != nullptr
+            ? ggml_mul  (ctx0, delta, slider_strength_t)
+            : ggml_scale(ctx0, delta, slider_strength);
+        return ggml_add(ctx0, proj, scaled);
+    };
     const int64_t n_embd_head = hparams.n_embd_head_v();
     GGML_ASSERT(n_embd_head == hparams.n_embd_head_k());
 
@@ -1085,7 +1103,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     if (use_slider) {
         // the q branch covers the full [q|gate] projection output, as in the reference
         ggml_tensor * delta = build_particle_slider_delta(ctx0, model.particle_slider, 0, cur);
-        Qcur_full = ggml_add(ctx0, Qcur_full, ggml_scale(ctx0, delta, slider_strength));
+        Qcur_full = slider_apply(Qcur_full, delta);
         cb(Qcur_full, "Qcur_full_slider", il);
     }
 
@@ -1102,7 +1120,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
 
     if (use_slider) {
         ggml_tensor * delta = build_particle_slider_delta(ctx0, model.particle_slider, 1, cur);
-        Kcur = ggml_add(ctx0, Kcur, ggml_scale(ctx0, delta, slider_strength));
+        Kcur = slider_apply(Kcur, delta);
         cb(Kcur, "Kcur_slider", il);
     }
 
@@ -1111,7 +1129,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
 
     if (use_slider) {
         ggml_tensor * delta = build_particle_slider_delta(ctx0, model.particle_slider, 2, cur);
-        Vcur = ggml_add(ctx0, Vcur, ggml_scale(ctx0, delta, slider_strength));
+        Vcur = slider_apply(Vcur, delta);
         cb(Vcur, "Vcur_slider", il);
     }
 
@@ -1156,7 +1174,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     if (use_slider) {
         // the o branch input is the gated attention output, as in the reference
         ggml_tensor * delta = build_particle_slider_delta(ctx0, model.particle_slider, 3, cur);
-        cur = ggml_add(ctx0, build_lora_mm(model.layers[il].wo, cur), ggml_scale(ctx0, delta, slider_strength));
+        cur = slider_apply(build_lora_mm(model.layers[il].wo, cur), delta);
     } else {
         cur = build_lora_mm(model.layers[il].wo, cur);
     }

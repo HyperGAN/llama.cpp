@@ -293,6 +293,14 @@ llama_context::llama_context(
 
     cparams.particle_slider_strength = params.particle_slider_strength;
 
+    // HyperGAN: resolve the thinking-phase strength — a negative value means
+    // "unset" and defaults to the response strength (no split, today's behavior)
+    cparams.particle_slider_thinking_strength = params.particle_slider_thinking_strength >= 0.0f
+        ? params.particle_slider_thinking_strength : params.particle_slider_strength;
+
+    // HyperGAN: every sequence starts in the thinking phase
+    particle_slider_phase.assign(cparams.n_seq_max, 1);
+
     cparams.flash_attn = params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_DISABLED;
     cparams.auto_fa    = params.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_AUTO;
 
@@ -1691,6 +1699,14 @@ bool llama_context::supports_state_row() const {
 
 void llama_context::set_nextn_layer_offset(int32_t offset) {
     cparams.nextn_layer_offset = offset;
+}
+
+void llama_context::particle_slider_set_seq_thinking(llama_seq_id seq_id, bool thinking) {
+    if (seq_id < 0 || (size_t) seq_id >= particle_slider_phase.size()) {
+        return;
+    }
+
+    particle_slider_phase[seq_id] = thinking ? 1 : 0;
 }
 
 void llama_context::set_causal_attn(bool value) {
@@ -3113,6 +3129,7 @@ llm_graph_params llama_context::graph_params(
         /*.mctx        =*/ mctx,
         /*.cross       =*/ &cross,
         /*.moe_cache   =*/ moe_cache.get(),
+        /*.particle_slider_seq_thinking =*/ particle_slider_phase.data(),
         /*.layer_inp_dev =*/ layer_inp_dev,
         /*.layer_inp_src =*/ supports_embd_row() ? cparams.ctx_other->get_layer_inp_dev() : nullptr,
         /*.h_nextn_dev   =*/ cparams.embeddings_nextn_dev ? h_nextn_dev : nullptr,
@@ -4471,6 +4488,7 @@ llama_context_params llama_context_default_params() {
         /*.yarn_beta_slow              =*/ -1.0f,
         /*.yarn_orig_ctx               =*/ 0,
         /*.particle_slider_strength    =*/ 0.0f,
+        /*.particle_slider_thinking_strength =*/ -1.0f,
         /*.cb_eval                     =*/ nullptr,
         /*.cb_eval_user_data           =*/ nullptr,
         /*.type_k                      =*/ GGML_TYPE_F16,
@@ -4708,6 +4726,10 @@ void llama_set_embeddings(llama_context * ctx, bool embeddings) {
 
 void llama_set_causal_attn(llama_context * ctx, bool causal_attn) {
     ctx->set_causal_attn(causal_attn);
+}
+
+void llama_particle_slider_set_seq_thinking(llama_context * ctx, llama_seq_id seq_id, bool thinking) {
+    ctx->particle_slider_set_seq_thinking(seq_id, thinking);
 }
 
 bool llama_get_causal_attn(const llama_context * ctx) {

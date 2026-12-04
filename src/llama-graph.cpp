@@ -309,6 +309,43 @@ bool llm_graph_input_pos::can_reuse(const llm_graph_params & params) {
     return res;
 }
 
+void llm_graph_input_particle_strength::set_input(const llama_ubatch * ubatch) {
+    if (t == nullptr) {
+        return;
+    }
+
+    const int64_t n_tokens = ubatch->n_tokens;
+
+    std::vector<float> data(n_tokens);
+    for (int64_t i = 0; i < n_tokens; ++i) {
+        // without phase tracking, sequences are in the thinking phase (their
+        // initial phase); with tracking, a token shared by several sequences
+        // counts as thinking while any of its sequences is thinking
+        bool thinking = seq_thinking == nullptr;
+        for (int32_t j = 0; j < ubatch->n_seq_id[i]; ++j) {
+            const llama_seq_id seq_id = ubatch->seq_id[i][j];
+            if (seq_thinking != nullptr && seq_id >= 0 && seq_thinking[seq_id]) {
+                thinking = true;
+                break;
+            }
+        }
+        data[i] = thinking ? strength_thinking : strength_response;
+    }
+
+    ggml_backend_tensor_set(t, data.data(), 0, n_tokens*ggml_element_size(t));
+}
+
+bool llm_graph_input_particle_strength::can_reuse(const llm_graph_params & params) {
+    bool res = true;
+
+    // the phase values are data (refreshed by set_input), not graph structure;
+    // only the token count and the phase source shape the graph
+    res &= t->ne[1] == params.ubatch.n_tokens;
+    res &= seq_thinking == params.particle_slider_seq_thinking;
+
+    return res;
+}
+
 void llm_graph_input_attn_temp::set_input(const llama_ubatch * ubatch) {
     if (ubatch->pos && attn_scale) {
         const int64_t n_tokens = ubatch->n_tokens;
@@ -1797,6 +1834,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     mctx             (params.mctx),
     cross            (params.cross),
     moe_cache        (params.moe_cache),
+    particle_slider_seq_thinking (params.particle_slider_seq_thinking),
     hdmd             (model.hdmd.rot.empty() ? nullptr : &model.hdmd),
     layer_inp_dev    (params.layer_inp_dev),
     layer_inp_src    (params.layer_inp_src),
@@ -3022,6 +3060,21 @@ ggml_tensor * llm_graph_context::build_inp_pos() const {
     cur = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, (int64_t)n_tokens*hparams.n_pos_per_embd());
     ggml_set_input(cur);
     cb(cur, "inp_pos", -1);
+
+    res->add_input(std::move(inp));
+
+    return cur;
+}
+
+ggml_tensor * llm_graph_context::build_inp_particle_strength() const {
+    auto inp = std::make_unique<llm_graph_input_particle_strength>(
+            cparams.particle_slider_thinking_strength, cparams.particle_slider_strength, particle_slider_seq_thinking);
+
+    auto & cur = inp->t;
+
+    cur = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 1, n_tokens);
+    ggml_set_input(cur);
+    cb(cur, "inp_particle_strength", -1);
 
     res->add_input(std::move(inp));
 

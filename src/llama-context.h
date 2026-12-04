@@ -140,6 +140,10 @@ struct llama_context {
     void set_nextn_layer_offset(int32_t offset);
     void set_causal_attn(bool value);
 
+    // HyperGAN: particle-slider phase of a sequence (thinking vs response), see
+    // llama_particle_slider_set_seq_thinking()
+    void particle_slider_set_seq_thinking(llama_seq_id seq_id, bool thinking);
+
     void set_adapters_lora(llama_adapter_lora ** adapters, size_t n_adapters, float * scales);
 
     bool adapters_lora_are_same(llama_adapter_lora ** adapters, size_t n_adapters, float * scales);
@@ -341,6 +345,12 @@ private:
     const llama_model & model;
 
     llama_cparams cparams;
+
+    // HyperGAN: per-sequence particle-slider phase, 1 = thinking, 0 = response;
+    // sized n_seq_max, all sequences start in the thinking phase. Read by the
+    // graph builder (via llm_graph_params) when a thinking/response strength
+    // split is configured; written through particle_slider_set_seq_thinking()
+    std::vector<uint8_t> particle_slider_phase;
 
     llama_adapter_cvec_ptr  cvec;
     llama_adapter_loras_ptr loras;

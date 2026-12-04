@@ -1781,6 +1781,7 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.kv_unified        = params.kv_unified;
 
     cparams.particle_slider_strength = params.particle_slider_strength;
+    cparams.particle_slider_thinking_strength = params.particle_slider_thinking_strength;
 
     cparams.type_k = params.cache_type_k;
     cparams.type_v = params.cache_type_v;

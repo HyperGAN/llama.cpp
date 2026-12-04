@@ -560,6 +560,7 @@ struct common_params {
 
     std::string particle_slider;                  // HyperGAN: path to particle slider GGUF sidecar (empty = none)
     float       particle_slider_strength = 1.25f; // HyperGAN: strength for --particle-slider
+    float       particle_slider_thinking_strength = -1.0f; // HyperGAN: thinking-phase strength for --particle-slider (-1 = same as --particle-slider-strength)
 
     std::vector<common_control_vector_load_info> control_vectors; // control vector with user defined scale
 
