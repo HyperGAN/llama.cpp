@@ -142,3 +142,37 @@ touched.
 - **Vision - PASS.** The server loads with `--mmproj` alongside the
   slider @ 1.25; a solid-red PNG probe answers "Red", matching the
   stock seat's answer to the same probe.
+
+## Dose search (2026-12-04)
+
+The Phase B results left the stability edge somewhere in (0.5, 1.0).
+A bisection on the same rig (side port, 32K context, MTP on, one server
+instance per strength) ran two probes per dose:
+
+- **Raw probe:** 512-token greedy (temperature 0, seed 42)
+  steam-locomotive completion. PASS = no repeated 60-char shingle in
+  the back half and a coherent tail.
+- **Chat thinking probe:** sheep-riddle chat completion (t=0.8,
+  seed 42, 1500 max tokens). PASS = reasoning segment closes, the
+  final answer is reached and correct, no loop shingle in reasoning
+  or content.
+
+| strength | raw probe | chat thinking | first divergence (raw / chat) |
+|---|---|---|---|
+| 0.5 | clean (Phase B) | pass | - |
+| 0.625 | PASS | PASS | char 68 / 72 |
+| 0.6875 | PASS | PASS | char 68 / 104 |
+| 0.75 | FAIL - verbatim sentence loop in the tail | pass | char 68 / 89 |
+| 1.0 | FAIL - verbatim bullet-block loop | pass on the short probe | char 68 / - |
+| 1.25 | FAIL - loop | FAIL - sampled reasoning collapse (Phase B) | char 68 / - |
+
+Decode speed at the searched doses: 60.7-70.8 tok/s, no dose cost.
+
+**Verdict:** the edge is bracketed to **(0.6875, 0.75)**. The
+recommended working dose is **0.6875** - the highest strength that
+passes both probes. Every dose steers from the same point (raw
+divergence at char 68, the same point as 1.0 and 1.25); what changes
+with dose is only whether the trajectory stays stable. Note the chat
+probe is short (~250-380 tokens); the 512-token raw probe is the
+binding constraint, and 1.0 passing the short chat probe does not
+make it safe for long generations.
