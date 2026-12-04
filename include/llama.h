@@ -358,6 +358,10 @@ extern "C" {
         // override key-value pairs of the model meta data
         const struct llama_model_kv_override * kv_overrides;
 
+        // [HyperGAN] path to a ParticleGAN particle slider GGUF sidecar to load
+        // together with the model (NULL = no slider, stock behavior)
+        const char * particle_slider_path;
+
         // Keep the booleans together to avoid misalignment during copy-by-value.
         bool vocab_only;      // only load the vocabulary, no weights
         bool check_tensors;   // validate model tensor data
@@ -399,6 +403,8 @@ extern "C" {
         float    yarn_beta_fast;   // YaRN low correction dim
         float    yarn_beta_slow;   // YaRN high correction dim
         uint32_t yarn_orig_ctx;    // YaRN original context size
+
+        float    particle_slider_strength; // [HyperGAN] strength of the model's particle slider (0 = skipped, base-exact)
 
         ggml_backend_sched_eval_callback cb_eval;
         void * cb_eval_user_data;

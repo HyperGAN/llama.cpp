@@ -1015,6 +1015,49 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
     return cur;
 }
 
+// HyperGAN: routed ParticleGAN slider delta for one branch, fp32 throughout.
+// x is the host projection's input ([in, n_tokens]); returns [out, n_tokens].
+// The math replicates the production core (particle_sliders.reference.RoutedMLP)
+// exactly: Linear -> LeakyReLU(0.2) x3 -> Linear MLPs, softmax routing over the
+// shared [128, 4] particle bank.
+static ggml_tensor * build_particle_slider_delta(
+        ggml_context * ctx0,
+        const llama_particle_slider & slider,
+        int branch_idx,
+        ggml_tensor * x) {
+    const llama_particle_slider_branch & br = slider.branches[branch_idx];
+
+    if (x->type != GGML_TYPE_F32) {
+        x = ggml_cast(ctx0, x, GGML_TYPE_F32);
+    }
+
+    auto mlp = [&](ggml_tensor * in, ggml_tensor * const * w, ggml_tensor * const * b) {
+        ggml_tensor * cur = in;
+        for (int i = 0; i < 4; i++) {
+            cur = ggml_add(ctx0, ggml_mul_mat(ctx0, w[i], cur), b[i]);
+            if (i < 3) {
+                cur = ggml_leaky_relu(ctx0, cur, 0.2f, false);
+            }
+        }
+        return cur;
+    };
+
+    ggml_tensor * h = ggml_mul_mat(ctx0, br.down_w, x); // [8, n_tokens]
+
+    ggml_tensor * q = mlp(h, br.router_w, br.router_b); // [4, n_tokens]
+
+    // w = softmax(q @ particles^T / sqrt(4)); particles is [4, 128] in ggml layout
+    ggml_tensor * scores = ggml_scale(ctx0, ggml_mul_mat(ctx0, slider.particles, q), 0.5f); // [128, n_tokens]
+    ggml_tensor * w      = ggml_soft_max(ctx0, scores);
+
+    ggml_tensor * z  = ggml_mul_mat(ctx0, slider.particles_t, w); // [4, n_tokens]
+    ggml_tensor * hz = ggml_concat(ctx0, h, z, 0);                // [12, n_tokens]
+
+    ggml_tensor * m = mlp(hz, br.net_w, br.net_b); // [8, n_tokens]
+
+    return ggml_mul_mat(ctx0, br.up_w, m); // [out, n_tokens]
+}
+
 ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
         llm_graph_input_attn_kv * inp,
         const llama_memory_hybrid_idx_context * mctx_hyb,
@@ -1022,6 +1065,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
         ggml_tensor *             cur,
         ggml_tensor *             inp_pos,
         int                       il) {
+    // HyperGAN: the particle slider applies at its trained layer only; strength 0
+    // skips the delta entirely, keeping the base graph bit-exact
+    const bool  use_slider      = model.particle_slider.loaded && il == model.particle_slider.layer &&
+                                  cparams.particle_slider_strength != 0.0f;
+    const float slider_strength = cparams.particle_slider_strength;
     const int64_t n_embd_head = hparams.n_embd_head_v();
     GGML_ASSERT(n_embd_head == hparams.n_embd_head_k());
 
@@ -1034,6 +1082,13 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     ggml_tensor * Qcur_full = build_lora_mm(model.layers[il].wq, cur); // [ (n_embd_head * 2) * n_head, n_tokens ]
     cb(Qcur_full, "Qcur_full", il);
 
+    if (use_slider) {
+        // the q branch covers the full [q|gate] projection output, as in the reference
+        ggml_tensor * delta = build_particle_slider_delta(ctx0, model.particle_slider, 0, cur);
+        Qcur_full = ggml_add(ctx0, Qcur_full, ggml_scale(ctx0, delta, slider_strength));
+        cb(Qcur_full, "Qcur_full_slider", il);
+    }
+
     ggml_tensor * Qcur = ggml_view_3d(ctx0, Qcur_full, n_embd_head, n_head, n_tokens,
         ggml_element_size(Qcur_full) * n_embd_head * 2,
         ggml_element_size(Qcur_full) * n_embd_head * 2 * n_head, 0);
@@ -1045,8 +1100,20 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     ggml_tensor * Kcur = build_lora_mm(model.layers[il].wk, cur);
     cb(Kcur, "Kcur", il);
 
+    if (use_slider) {
+        ggml_tensor * delta = build_particle_slider_delta(ctx0, model.particle_slider, 1, cur);
+        Kcur = ggml_add(ctx0, Kcur, ggml_scale(ctx0, delta, slider_strength));
+        cb(Kcur, "Kcur_slider", il);
+    }
+
     ggml_tensor * Vcur = build_lora_mm(model.layers[il].wv, cur);
     cb(Vcur, "Vcur", il);
+
+    if (use_slider) {
+        ggml_tensor * delta = build_particle_slider_delta(ctx0, model.particle_slider, 2, cur);
+        Vcur = ggml_add(ctx0, Vcur, ggml_scale(ctx0, delta, slider_strength));
+        cb(Vcur, "Vcur_slider", il);
+    }
 
     Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens);
     Kcur = build_norm(Kcur, model.layers[il].attn_k_norm, nullptr, LLM_NORM_RMS, il);
@@ -1086,7 +1153,13 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     cur = ggml_mul(ctx0, cur, gate_sigmoid);
     cb(cur, "attn_gated", il);
 
-    cur = build_lora_mm(model.layers[il].wo, cur);
+    if (use_slider) {
+        // the o branch input is the gated attention output, as in the reference
+        ggml_tensor * delta = build_particle_slider_delta(ctx0, model.particle_slider, 3, cur);
+        cur = ggml_add(ctx0, build_lora_mm(model.layers[il].wo, cur), ggml_scale(ctx0, delta, slider_strength));
+    } else {
+        cur = build_lora_mm(model.layers[il].wo, cur);
+    }
     cb(cur, "attn_output", il);
 
     return cur;

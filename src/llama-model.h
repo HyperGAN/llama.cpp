@@ -814,6 +814,53 @@ struct llama_rope_params {
     ggml_tensor * k_norm  = nullptr; // K norm weight applied after RoPE, a K-shift has to undo it
 };
 
+//
+// HyperGAN: routed ParticleGAN particle slider (GGUF sidecar)
+//
+// A trained "text-vibe-routed-v2" slider: one shared [128, 4] particle bank and
+// four routed branches (q/k/v/o) that add a small routed delta to the outputs of
+// one transformer layer's attention projections, computed from the projections'
+// inputs, in fp32:
+//
+//   h     = down_b(x)                                // Linear(in, 8), no bias
+//   q     = router_b(h)                              // MLP 8->16->16->16->4, LeakyReLU(0.2)
+//   w     = softmax(q @ particles^T / sqrt(4))       // particles: shared [128, 4]
+//   z     = w @ particles                            // [.., 4]
+//   delta = up_b(net_b(cat(h, z)))                   // net: MLP 12->48->48->48->8
+//   out   = proj_out + strength * delta
+//
+// Loaded from a GGUF sidecar (see convert_particle_slider_to_gguf.py). When no
+// slider is loaded, or the context strength is 0, the graph is left unchanged
+// (the delta is not even built), so stock behavior is preserved bit-for-bit.
+//
+
+struct llama_particle_slider_branch {
+    ggml_tensor * down_w = nullptr;              // [in, 8]  (no bias)
+    ggml_tensor * router_w[4] = {};              // 8 -> 16 -> 16 -> 16 -> 4
+    ggml_tensor * router_b[4] = {};
+    ggml_tensor * net_w[4]    = {};              // 12 -> 48 -> 48 -> 48 -> 8
+    ggml_tensor * net_b[4]    = {};
+    ggml_tensor * up_w = nullptr;                // [8, out] (no bias)
+};
+
+struct llama_particle_slider {
+    bool        loaded           = false;
+    int32_t     layer            = -1;    // transformer layer the slider applies to
+    float       default_strength = 0.0f;  // native strength recorded in the sidecar
+    std::string format;                   // e.g. "text-vibe-routed-v2"
+
+    ggml_tensor * particles   = nullptr;  // [4, 128] shared particle bank (ggml layout)
+    ggml_tensor * particles_t = nullptr;  // [128, 4] the same bank, transposed for the z mix
+
+    llama_particle_slider_branch branches[4]; // q, k, v, o (sidecar branch order)
+
+    ggml_context_ptr        ctx;
+    ggml_backend_buffer_ptr buf;
+
+    // load a slider sidecar for a model whose tensors are already loaded; false on error
+    bool load(llama_model & model, const char * path);
+};
+
 struct llama_model {
     llm_type type = LLM_TYPE_UNKNOWN;
     llm_arch arch = LLM_ARCH_UNKNOWN;
@@ -999,6 +1046,9 @@ struct llama_model {
 
     // for keeping track of associated LoRA adapters
     std::unordered_set<llama_adapter_lora *> loras;
+
+    // HyperGAN: particle slider loaded from a GGUF sidecar (inactive when not loaded)
+    llama_particle_slider particle_slider;
 
     // which tensors can be prefetched - driven by TENSOR_READ_LAZY
     std::unordered_set<const ggml_tensor *> can_prefetch;

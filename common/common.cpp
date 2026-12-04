@@ -1724,6 +1724,11 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     mparams.progress_callback           = params.load_progress_callback;
     mparams.progress_callback_user_data = params.load_progress_callback_user_data;
     mparams.no_alloc                    = params.no_alloc;
+
+    if (!params.particle_slider.empty()) {
+        // note: the common_params object outlives the model load in all common-based tools
+        mparams.particle_slider_path = params.particle_slider.c_str();
+    }
     mparams.load_mtp                    = params.load_mtp || std::find(params.speculative.types.begin(), params.speculative.types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
 
     return mparams;
@@ -1774,6 +1779,8 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.op_offload        = !params.no_op_offload;
     cparams.swa_full          = params.swa_full;
     cparams.kv_unified        = params.kv_unified;
+
+    cparams.particle_slider_strength = params.particle_slider_strength;
 
     cparams.type_k = params.cache_type_k;
     cparams.type_v = params.cache_type_v;

@@ -1,0 +1,117 @@
+# ParticleGAN particle slider in llama.cpp (HyperGAN fork)
+
+This branch adds runtime support for HyperGAN **ParticleGAN particle
+sliders** to llama.cpp, based on upstream commit `59b7165` (the master build
+that serves Qwen4-35B-A3B on HyperGAN's Framework box). It was developed
+against the `kvothe` slider for Qwen4-35B-A3B and the stock
+`Qwen4-35B-A3B-UD-Q4_K_M` GGUF.
+
+A particle slider is a small trained adapter — a routed ParticleGAN
+projection — that adds a delta to the outputs of one transformer layer's
+attention projections, computed from the projections' *inputs*. The backbone
+stays frozen; the slider is loaded from a GGUF sidecar next to the model.
+
+## The math
+
+The forward math replicates the production core
+(`HyperGAN/particle-sliders`, `particle_sliders/routed_mixer.py` +
+`reference.py::RoutedMLP`) exactly. Per branch `b` (q/k/v/o), with host
+projection input `x` (not the projection output), in fp32:
+
+```
+h     = down_b(x)                            # Linear(in, 8), no bias
+q     = router_b(h)                          # MLP 8->16->16->16->4, LeakyReLU(0.2)
+w     = softmax(q @ particles^T / sqrt(4))   # particles: shared bank [128, 4]
+z     = w @ particles                        # [.., 4]
+delta = up_b(net_b(cat(h, z)))               # net: MLP 12->48->48->48->8, LeakyReLU(0.2)
+out   = proj_out + strength * delta
+```
+
+Both MLPs are the core's `mlp()` shape: Linear -> LeakyReLU(0.2) three times,
+then a final Linear. The `particles` bank is shared by all four branches.
+
+For Qwen4 (`qwen4exp`), the slider targets **layer 39** — the last
+full-attention layer. The q branch covers the full `[q|gate]` projection
+output (8192 wide), exactly as the reference `q_proj` does; the o branch
+input is the gated attention output, as in the reference.
+
+Strength semantics are the core's hook semantics: strength multiplies the
+delta; **strength 0 skips the delta entirely** (it is not built into the
+graph), so output is bit-exact base. No `--particle-slider` flag at all =
+stock llama.cpp, unchanged graph, unchanged behavior.
+
+## Converting a slider artifact
+
+Artifacts ship as `particle.safetensors` (format `text-vibe-routed-v2`).
+Convert to the GGUF sidecar with the script at the repo root:
+
+```
+python3 convert_particle_slider_to_gguf.py \
+    --outfile kvothe.gguf \
+    /path/to/kvothe--ac85b84a/particle.safetensors
+```
+
+Tensor names are kept verbatim (`branches.0.down.weight`, `particles`, ...);
+the sidecar records `particle_slider.format`, `particle_slider.target_layer`
+and `particle_slider.default_strength` (the artifact's native alpha) as
+metadata. The loader validates the format, the branch shapes, and that the
+branch input/output dims match the target layer's q/k/v/o projections of the
+loaded model.
+
+## Serving
+
+```
+llama-server -m Qwen4-35B-A3B-UD-Q4_K_M.gguf \
+    --particle-slider kvothe.gguf \
+    --particle-slider-strength 1.25
+```
+
+- `--particle-slider <file>`: GGUF sidecar to load with the model.
+- `--particle-slider-strength <f>`: server-wide strength (common default
+  1.25, kvothe's native strength). `0` = base-exact.
+
+The flags are common args, so `llama-cli` and the other common-based tools
+accept them too. The slider tensors are allocated on the target layer's
+device buffer type, so the delta math runs where the attention runs.
+
+### Not in this build
+
+- **Per-request strength.** The strength is a context parameter baked into
+  the graph as a scalar. Per-request strengths (as in the TokenSpeed fork)
+  would need a per-row strength graph input resolved from slot sampling
+  params at graph-build time.
+- **Thinking-strength split.** TokenSpeed carries the two-strength design
+  (response vs thinking segment, tracked from the token stream). Here it
+  would need the same per-row strength input plus think-state tracking in
+  the server; the graph helper itself is strength-agnostic.
+- **Other layers / architectures.** The loader is generic, but the graph
+  hook exists only in the `qwen4exp` builder, at the layer recorded in the
+  sidecar. Sliders trained for other layers of Qwen4 work by changing the
+  sidecar's target layer; other architectures need their own hook.
+
+## Implementation map
+
+| Piece | Location |
+| --- | --- |
+| Public params | `include/llama.h` (`llama_model_params.particle_slider_path`, `llama_context_params.particle_slider_strength`) |
+| Slider struct | `src/llama-model.h` (`llama_particle_slider`, member of `llama_model`) |
+| Sidecar loader | `src/llama-adapter.cpp` (`llama_particle_slider::load`, mirrors the LoRA loader's GGUF/buffer idiom) |
+| Load hook | `src/llama.cpp` (after `load_tensors`, when a path is set) |
+| Context plumbing | `src/llama-cparams.h`, `src/llama-context.cpp` |
+| Graph hook | `src/models/qwen4exp.cpp` (`build_particle_slider_delta` + four call sites in `build_layer_attn`) |
+| CLI/server surface | `common/arg.cpp`, `common/common.{h,cpp}` |
+| Converter | `convert_particle_slider_to_gguf.py` |
+
+## Measured results
+
+Build verified 2026-12-04 against the seat's exact configuration (Vulkan,
+Release, master `59b7165`): `llama-server` and `llama-cli` build clean and
+expose `--particle-slider` / `--particle-slider-strength`. The kvothe
+artifact converts to a 73-tensor, 0.76 MiB sidecar; the loader validates
+the format, the branch shapes, and the projection dims against the loaded
+model.
+
+GPU verification (strength-0 bit-exactness vs the unpatched server,
+strength-1.25 divergence/coherence over ~450 tokens, decode tok/s cost,
+mmproj load) is **pending a quiet window on the test box** and lands in a
+follow-up commit. Do not treat the serving path as verified until it does.

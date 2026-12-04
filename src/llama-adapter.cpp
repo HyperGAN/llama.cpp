@@ -525,3 +525,245 @@ const llama_token * llama_adapter_get_alora_invocation_tokens(const llama_adapte
     GGML_ASSERT(adapter);
     return adapter->alora_invocation_tokens.data();
 }
+
+//
+// particle slider (HyperGAN)
+//
+// Loads a routed ParticleGAN slider from a GGUF sidecar produced by
+// convert_particle_slider_to_gguf.py. The tensors are placed on the buffer
+// type of the target layer, so the graph ops run on the same device as the
+// attention projections they modulate.
+//
+
+bool llama_particle_slider::load(llama_model & model, const char * path) {
+    FILE * file = fopen(path, "rb");
+    if (file == nullptr) {
+        LLAMA_LOG_ERROR("%s: failed to open particle slider file '%s'\n", __func__, path);
+        return false;
+    }
+
+    ggml_context * ctx_init = nullptr;
+    gguf_init_params meta_gguf_params = {
+        /* .no_alloc = */ true,
+        /* .ctx      = */ &ctx_init,
+    };
+
+    gguf_context_ptr ctx_gguf { gguf_init_from_file_ptr(file, meta_gguf_params) };
+    if (!ctx_gguf) {
+        fclose(file);
+        LLAMA_LOG_ERROR("%s: failed to load particle slider from '%s'\n", __func__, path);
+        return false;
+    }
+
+    ggml_context_ptr ctx_meta { ctx_init };
+
+    // must come after gguf_init_from_file_ptr, the llama_file constructor moves the file position
+    llama_file gguf_file(file);
+
+    auto get_kv_str = [&](const std::string & key) -> std::string {
+        const int id = gguf_find_key(ctx_gguf.get(), key.c_str());
+        return id < 0 ? "" : std::string(gguf_get_val_str(ctx_gguf.get(), id));
+    };
+    auto get_kv_f32 = [&](const std::string & key) -> float {
+        const int id = gguf_find_key(ctx_gguf.get(), key.c_str());
+        return id < 0 ? 0.0f : gguf_get_val_f32(ctx_gguf.get(), id);
+    };
+
+    format = get_kv_str("particle_slider.format");
+    if (format != "text-vibe-routed-v2") {
+        LLAMA_LOG_ERROR("%s: unsupported particle slider format '%s' (expected 'text-vibe-routed-v2')\n", __func__, format.c_str());
+        return false;
+    }
+
+    {
+        const int id = gguf_find_key(ctx_gguf.get(), "particle_slider.target_layer");
+        if (id < 0) {
+            LLAMA_LOG_ERROR("%s: particle slider sidecar has no 'particle_slider.target_layer'\n", __func__);
+            return false;
+        }
+        layer = (int32_t) gguf_get_val_u32(ctx_gguf.get(), id);
+    }
+    default_strength = get_kv_f32("particle_slider.default_strength");
+
+    if (layer < 0 || layer >= (int32_t) model.hparams.n_layer()) {
+        LLAMA_LOG_ERROR("%s: particle slider target layer %d is out of range [0, %u)\n", __func__, layer, model.hparams.n_layer());
+        return false;
+    }
+
+    // tensors of the sidecar (metadata only at this point)
+    std::map<std::string, ggml_tensor *> tensors;
+    for (ggml_tensor * cur = ggml_get_first_tensor(ctx_meta.get()); cur; cur = ggml_get_next_tensor(ctx_meta.get(), cur)) {
+        tensors[cur->name] = cur;
+    }
+    auto find_tensor = [&](const std::string & name) -> ggml_tensor * {
+        auto it = tensors.find(name);
+        return it == tensors.end() ? nullptr : it->second;
+    };
+
+    // device context on the target layer's buffer type
+    const ggml_backend_buffer_type_t buft = model.select_buft(layer);
+
+    ggml_context * ctx_dev = nullptr;
+    {
+        ggml_init_params params = {
+            /*.mem_size   =*/ (gguf_get_n_tensors(ctx_gguf.get()) + 1)*ggml_tensor_overhead(),
+            /*.mem_buffer =*/ NULL,
+            /*.no_alloc   =*/ true,
+        };
+        ctx_dev = ggml_init(params);
+    }
+    if (!ctx_dev) {
+        LLAMA_LOG_ERROR("%s: failed to allocate context for particle slider\n", __func__);
+        return false;
+    }
+    ctx.reset(ctx_dev);
+
+    std::vector<std::pair<ggml_tensor *, ggml_tensor *>> dev_tensors; // (meta, device)
+    auto dup_tensor = [&](const std::string & name) -> ggml_tensor * {
+        ggml_tensor * orig = find_tensor(name);
+        if (!orig) {
+            LLAMA_LOG_ERROR("%s: particle slider tensor '%s' is missing\n", __func__, name.c_str());
+            return nullptr;
+        }
+        ggml_tensor * dev = ggml_dup_tensor(ctx_dev, orig);
+        ggml_set_name(dev, orig->name);
+        dev_tensors.emplace_back(orig, dev);
+        return dev;
+    };
+
+    bool ok = true;
+
+    particles = dup_tensor("particles");
+    ok &= particles != nullptr;
+
+    for (int b = 0; b < 4 && ok; b++) {
+        llama_particle_slider_branch & br = branches[b];
+        const std::string prefix = "branches." + std::to_string(b);
+        br.down_w = dup_tensor(prefix + ".down.weight");
+        br.up_w   = dup_tensor(prefix + ".up.weight");
+        for (int j = 0; j < 4; j++) {
+            const std::string idx = std::to_string(2*j);
+            br.router_w[j] = dup_tensor(prefix + ".routed.router." + idx + ".weight");
+            br.router_b[j] = dup_tensor(prefix + ".routed.router." + idx + ".bias");
+            br.net_w[j]    = dup_tensor(prefix + ".routed.net."    + idx + ".weight");
+            br.net_b[j]    = dup_tensor(prefix + ".routed.net."    + idx + ".bias");
+        }
+        ok &= br.down_w && br.up_w;
+        for (int j = 0; j < 4; j++) {
+            ok &= br.router_w[j] && br.router_b[j] && br.net_w[j] && br.net_b[j];
+        }
+    }
+    if (!ok) {
+        return false;
+    }
+
+    // the z mix needs the bank in the opposite orientation; keep a transposed copy
+    particles_t = ggml_new_tensor_2d(ctx_dev, GGML_TYPE_F32, 128, 4);
+    ggml_set_name(particles_t, "particles_t");
+
+    // shape validation
+    auto expect_dims = [&](const ggml_tensor * t, std::initializer_list<int64_t> ne, const char * what) -> bool {
+        if (t->type != GGML_TYPE_F32 || (size_t) ggml_n_dims(t) != ne.size()) {
+            LLAMA_LOG_ERROR("%s: particle slider tensor '%s' has unexpected type/shape\n", __func__, what);
+            return false;
+        }
+        size_t i = 0;
+        for (const int64_t v : ne) {
+            if (t->ne[i++] != v) {
+                LLAMA_LOG_ERROR("%s: particle slider tensor '%s' has unexpected shape\n", __func__, what);
+                return false;
+            }
+        }
+        return true;
+    };
+
+    ok &= expect_dims(particles, {4, 128}, "particles");
+    {
+        static constexpr int64_t router_dims[4][2] = { {8, 16}, {16, 16}, {16, 16}, {16, 4} };
+        static constexpr int64_t net_dims[4][2]    = { {12, 48}, {48, 48}, {48, 48}, {48, 8} };
+        for (int b = 0; b < 4; b++) {
+            const llama_particle_slider_branch & br = branches[b];
+            ok &= br.down_w->type == GGML_TYPE_F32 && br.down_w->ne[1] == 8;
+            ok &= br.up_w->type   == GGML_TYPE_F32 && br.up_w->ne[0]   == 8;
+            for (int j = 0; j < 4; j++) {
+                ok &= expect_dims(br.router_w[j], {router_dims[j][0], router_dims[j][1]}, br.router_w[j]->name);
+                ok &= expect_dims(br.router_b[j], {router_dims[j][1]}, br.router_b[j]->name);
+                ok &= expect_dims(br.net_w[j],    {net_dims[j][0],    net_dims[j][1]},    br.net_w[j]->name);
+                ok &= expect_dims(br.net_b[j],    {net_dims[j][1]},    br.net_b[j]->name);
+            }
+        }
+    }
+
+    // the branches must line up with the target layer's projections of this model
+    {
+        const llama_layer & ml = model.layers[layer];
+        if (!ml.wq || !ml.wk || !ml.wv || !ml.wo) {
+            LLAMA_LOG_ERROR("%s: target layer %d has no attention projections\n", __func__, layer);
+            return false;
+        }
+        const ggml_tensor * proj[4] = { ml.wq, ml.wk, ml.wv, ml.wo };
+        for (int b = 0; b < 4; b++) {
+            if (branches[b].down_w->ne[0] != proj[b]->ne[0] || branches[b].up_w->ne[1] != proj[b]->ne[1]) {
+                LLAMA_LOG_ERROR("%s: particle slider branch %d does not match layer %d projection '%s' shape\n",
+                        __func__, b, layer, proj[b]->name);
+                return false;
+            }
+        }
+    }
+    if (!ok) {
+        return false;
+    }
+
+    // allocate the device buffer
+    buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_dev, buft));
+    if (!buf) {
+        LLAMA_LOG_ERROR("%s: failed to allocate buffer for particle slider\n", __func__);
+        return false;
+    }
+
+    // copy the tensor data from the file
+    auto read_tensor_data = [&](ggml_tensor * orig, std::vector<uint8_t> & out) -> bool {
+        const size_t offs = gguf_get_data_offset(ctx_gguf.get()) + gguf_get_tensor_offset(ctx_gguf.get(), gguf_find_tensor(ctx_gguf.get(), orig->name));
+        const size_t size = ggml_nbytes(orig);
+        if (offs + size < offs || offs + size > gguf_file.size()) {
+            LLAMA_LOG_ERROR("%s: particle slider tensor '%s' data is not within the file bounds\n", __func__, orig->name);
+            return false;
+        }
+        out.resize(size);
+        gguf_file.seek(offs, SEEK_SET);
+        gguf_file.read_raw(out.data(), size);
+        return true;
+    };
+
+    std::vector<uint8_t> read_buf;
+    for (auto & it : dev_tensors) {
+        if (!read_tensor_data(it.first, read_buf)) {
+            return false;
+        }
+        ggml_backend_tensor_set(it.second, read_buf.data(), 0, read_buf.size());
+    }
+
+    // fill the transposed bank: particles_t(p, d) = particles(d, p)
+    {
+        ggml_tensor * orig = find_tensor("particles");
+        if (!read_tensor_data(orig, read_buf)) {
+            return false;
+        }
+        const float * src = (const float *) read_buf.data();
+        std::vector<float> transposed(128*4);
+        for (int64_t d = 0; d < 4; d++) {
+            for (int64_t p = 0; p < 128; p++) {
+                transposed[p + 128*d] = src[d + 4*p];
+            }
+        }
+        ggml_backend_tensor_set(particles_t, transposed.data(), 0, transposed.size()*sizeof(float));
+    }
+
+    loaded = true;
+
+    LLAMA_LOG_INFO("%s: loaded particle slider from '%s': format %s, layer %d, native strength %.3f, %.2f MiB on %s\n",
+            __func__, path, format.c_str(), layer, default_strength,
+            ggml_backend_buffer_get_size(buf.get())/1024.0/1024.0, ggml_backend_buffer_name(buf.get()));
+
+    return true;
+}

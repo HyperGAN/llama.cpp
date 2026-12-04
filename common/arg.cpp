@@ -2985,6 +2985,21 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         // we define this arg on both COMMON and EXPORT_LORA, so when showing help message of export-lora, it will be categorized as "example-specific" arg
     ).set_examples({LLAMA_EXAMPLE_COMMON, LLAMA_EXAMPLE_EXPORT_LORA}));
     add_opt(common_arg(
+        {"--particle-slider"}, "FNAME",
+        "path to a ParticleGAN particle slider GGUF sidecar to apply inside the model graph (HyperGAN)\n"
+        "convert an artifact with convert_particle_slider_to_gguf.py; no slider is loaded by default",
+        [](common_params & params, const std::string & value) {
+            params.particle_slider = value;
+        }
+    ));
+    add_opt(common_arg(
+        {"--particle-slider-strength"}, "N",
+        string_format("strength of the particle slider (default: %.2f); 0 = base-exact, the delta is not computed", (double) params.particle_slider_strength),
+        [](common_params & params, const std::string & value) {
+            params.particle_slider_strength = std::stof(value);
+        }
+    ));
+    add_opt(common_arg(
         {"--control-vector"}, "FNAME",
         "add a control vector\nnote: use comma-separated values to add multiple control vectors",
         [](common_params & params, const std::string & value) {
