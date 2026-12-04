@@ -111,7 +111,34 @@ artifact converts to a 73-tensor, 0.76 MiB sidecar; the loader validates
 the format, the branch shapes, and the projection dims against the loaded
 model.
 
-GPU verification (strength-0 bit-exactness vs the unpatched server,
-strength-1.25 divergence/coherence over ~450 tokens, decode tok/s cost,
-mmproj load) is **pending a quiet window on the test box** and lands in a
-follow-up commit. Do not treat the serving path as verified until it does.
+GPU verification ran 2026-12-04 on the test box (Framework, gfx1151) as
+soon as a quiet window opened: patched server on a side port
+(127.0.0.1:8311, 32K context, seat-identical flags otherwise, MTP draft
+on), stock Qwen4 UD-Q4_K_M, kvothe sidecar. The production seat was not
+touched.
+
+- **Base-exactness - PASS.** Same prompt, temperature 0, fixed seed,
+  256 tokens: patched with no flag is byte-identical to the unpatched
+  seat binary, and patched @ strength 0 is byte-identical to the
+  unpatched binary (256/256 tokens both).
+- **Divergence - PASS.** @ 1.25 the output parts from base at
+  character 68 and follows its own trajectory for the full 512-token
+  probe.
+- **Coherence - dose-dependent, read carefully.** @ 0.5 the full
+  512-token greedy probe is clean, structured prose end to end.
+  @ 1.25 (the artifact's native strength) the first ~150 tokens are
+  coherent, then the generation degrades into repetition: a verbatim
+  bullet-block loop in the greedy raw completion, and a token-attractor
+  collapse in sampled (t=0.8) chat reasoning. Short generations
+  (~230 tokens, the span the TokenSpeed matrix probed) sit inside the
+  coherent head. Treat 1.25 as hot for long generations on this base;
+  the integration itself is dose-clean (0 = bit-exact, 0.5 = stable,
+  1.25 = unstable), which is the slider's dose-response, not a wiring
+  error.
+- **Speed - no measurable cost.** Decode on the 512-token probe, same
+  config: stock 60.2 tok/s, @ 0.5 66.0 tok/s, @ 1.25 65.4 tok/s
+  (batch 1; the differences are MTP draft-acceptance noise). The delta
+  is four small fp32 branches on one layer.
+- **Vision - PASS.** The server loads with `--mmproj` alongside the
+  slider @ 1.25; a solid-red PNG probe answers "Red", matching the
+  stock seat's answer to the same probe.
