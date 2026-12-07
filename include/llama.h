@@ -404,7 +404,7 @@ extern "C" {
         float    yarn_beta_slow;   // YaRN high correction dim
         uint32_t yarn_orig_ctx;    // YaRN original context size
 
-        float    particle_slider_strength; // [HyperGAN] strength of the model's particle slider (0 = skipped, base-exact)
+        float    particle_slider_strength; // [HyperGAN] strength of the model's particle slider; -1 = unset (the sidecar's native strength), 0 = skipped, base-exact
         float    particle_slider_thinking_strength; // [HyperGAN] thinking-phase strength of the particle slider; negative = unset (defaults to particle_slider_strength, i.e. no split)
 
         ggml_backend_sched_eval_callback cb_eval;
@@ -1149,6 +1149,17 @@ extern "C" {
     // keeps raw (non-chat) sequences in the response phase from the start.
     // No-op when seq_id is out of range.
     LLAMA_API void llama_particle_slider_set_seq_thinking(struct llama_context * ctx, llama_seq_id seq_id, bool thinking);
+
+    // [HyperGAN] Register the model's think-start / think-end tokens for
+    // token-driven phase tracking: llama_decode scans every ubatch and
+    // flips a sequence's particle-slider phase when these tokens pass
+    // through — including prompt tokens, so a prompt that already closed
+    // its think block (no-think chat templates, prefills) runs at response
+    // strength, and a raw completion that opens a think block runs at
+    // thinking strength. LLAMA_TOKEN_NULL disables a direction.
+    // llama-server registers these from the vocab automatically; direct
+    // API users should set them once after context creation.
+    LLAMA_API void llama_particle_slider_set_think_tokens(struct llama_context * ctx, llama_token think_start, llama_token think_end);
 
     // Returns whether the context is currently using causal attention
     LLAMA_API bool llama_get_causal_attn(const struct llama_context * ctx);

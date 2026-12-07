@@ -614,6 +614,23 @@ bool llama_particle_slider::load(llama_model & model, const char * path) {
             plan.push_back({layer, p});
         }
         branch_scale = 1.0f;
+        // the v1 branch order is fixed q/k/v/o — verify the sidecar's
+        // recorded targets say the same, so a permuted sidecar cannot
+        // misbind silently (older sidecars without the key keep loading)
+        {
+            const std::string tg = get_kv_str("particle_slider.targets");
+            if (!tg.empty()) {
+                const std::string want =
+                    "layers." + std::to_string(layer) + ".self_attn.q_proj," +
+                    "layers." + std::to_string(layer) + ".self_attn.k_proj," +
+                    "layers." + std::to_string(layer) + ".self_attn.v_proj," +
+                    "layers." + std::to_string(layer) + ".self_attn.o_proj";
+                if (tg != want) {
+                    LLAMA_LOG_ERROR("%s: v1 particle slider targets '%s' do not match the expected q/k/v/o order for layer %d\n", __func__, tg.c_str(), layer);
+                    return false;
+                }
+            }
+        }
     } else {
         layer = -1;
         const uint32_t rank  = get_kv_u32("particle_slider.rank", 16);
@@ -644,7 +661,12 @@ bool llama_particle_slider::load(llama_model & model, const char * path) {
                 const size_t dot = t.find('.', 7);
                 if (dot != std::string::npos) {
                     try {
-                        bl = (int32_t) std::stoi(t.substr(7, dot - 7));
+                        const std::string seg = t.substr(7, dot - 7);
+                        size_t used = 0;
+                        bl = (int32_t) std::stoi(seg, &used);
+                        if (used != seg.size()) {
+                            bl = -1;
+                        }
                     } catch (...) {
                         bl = -1;
                     }
@@ -668,7 +690,10 @@ bool llama_particle_slider::load(llama_model & model, const char * path) {
     // tensors of the sidecar (metadata only at this point)
     std::map<std::string, ggml_tensor *> tensors;
     for (ggml_tensor * cur = ggml_get_first_tensor(ctx_meta.get()); cur; cur = ggml_get_next_tensor(ctx_meta.get(), cur)) {
-        tensors[cur->name] = cur;
+        if (!tensors.emplace(cur->name, cur).second) {
+            LLAMA_LOG_ERROR("%s: particle slider sidecar has a duplicate tensor named '%s'\n", __func__, cur->name);
+            return false;
+        }
     }
     auto find_tensor = [&](const std::string & name) -> ggml_tensor * {
         auto it = tensors.find(name);
@@ -781,6 +806,7 @@ bool llama_particle_slider::load(llama_model & model, const char * path) {
         ok &= br.net_w[2]->ne[0] == bw && br.net_w[2]->ne[1] == bw;
         ok &= br.net_w[3]->ne[0] == bw && br.net_w[3]->ne[1] == rank_r;
         for (int j = 0; j < 4; j++) {
+            ok &= br.router_w[j]->type == GGML_TYPE_F32 && br.net_w[j]->type == GGML_TYPE_F32;
             ok &= br.router_b[j]->type == GGML_TYPE_F32 && br.net_b[j]->type == GGML_TYPE_F32;
         }
         ok &= br.router_b[0]->ne[0] == rw && br.router_b[1]->ne[0] == rw &&

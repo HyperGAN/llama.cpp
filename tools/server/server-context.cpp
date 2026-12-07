@@ -1062,8 +1062,10 @@ public:
     mtmd_helper_init_opt init_opt = mtmd_helper_init_opt_default();
     const llama_vocab * vocab = nullptr;
 
-    // HyperGAN: particle-slider think-end token (</think>), resolved lazily from
-    // the vocab; a sequence generating it flips to the response phase
+    // HyperGAN: particle-slider think tokens (<think> / </think>), resolved
+    // lazily from the vocab; registered on the contexts for token-driven
+    // phase tracking, and the end token also flips the phase at sample time
+    llama_token particle_think_start     = LLAMA_TOKEN_NULL;
     llama_token particle_think_end       = LLAMA_TOKEN_NULL;
     bool        particle_think_end_tried = false;
 
@@ -1360,6 +1362,10 @@ private:
 
         vocab = llama_model_get_vocab(model_tgt);
 
+        // HyperGAN: register the particle-slider think tokens before any
+        // prompt is processed, so prompt-side phase tracking is active
+        ensure_particle_think_tokens();
+
         try {
             decision.init(model_tgt);
         } catch (const std::exception & e) {
@@ -1399,6 +1405,8 @@ private:
 
                 params_base.speculative.draft.ctx_tgt = ctx_tgt;
                 params_base.speculative.draft.ctx_dft = ctx_dft;
+
+                apply_particle_think_tokens(ctx_dft);
             }
 
             load_progress_callback(1.0f, &load_progress_spec);
@@ -2148,18 +2156,43 @@ private:
         return true;
     }
 
-    // HyperGAN: resolve the think-end token (</think>) from the vocab, once; it
-    // must tokenize to exactly one token for the phase flip to be well-defined
-    llama_token get_particle_think_end() {
-        if (!particle_think_end_tried) {
-            particle_think_end_tried = true;
-            if (vocab != nullptr) {
-                const auto toks = common_tokenize(vocab, "</think>", false, true);
-                if (toks.size() == 1) {
-                    particle_think_end = toks[0];
-                }
-            }
+    void apply_particle_think_tokens(llama_context * ctx) {
+        if (ctx != nullptr) {
+            llama_particle_slider_set_think_tokens(ctx, particle_think_start, particle_think_end);
         }
+    }
+
+    // HyperGAN: resolve the think tokens (<think> / </think>) from the vocab,
+    // once; each must tokenize to exactly one token for phase tracking to be
+    // well-defined. Called eagerly from load_model() so prompt processing is
+    // already tracked — a lazy first call from process_token() would miss
+    // the prompt. Registers on the contexts that exist so far.
+    void ensure_particle_think_tokens() {
+        if (particle_think_end_tried) {
+            return;
+        }
+        particle_think_end_tried = true;
+        if (vocab == nullptr) {
+            return;
+        }
+        const auto toks_end = common_tokenize(vocab, "</think>", false, true);
+        if (toks_end.size() == 1) {
+            particle_think_end = toks_end[0];
+        } else {
+            SRV_WRN("%s: particle slider: '</think>' did not resolve to a single token (%zu) — prompt-side phase tracking is off\n", __func__, toks_end.size());
+        }
+        const auto toks_start = common_tokenize(vocab, "<think>", false, true);
+        if (toks_start.size() == 1) {
+            particle_think_start = toks_start[0];
+        } else {
+            SRV_WRN("%s: particle slider: '<think>' did not resolve to a single token (%zu) — think-start phase tracking is off\n", __func__, toks_start.size());
+        }
+        apply_particle_think_tokens(ctx_tgt);
+        apply_particle_think_tokens(ctx_dft);
+    }
+
+    llama_token get_particle_think_end() {
+        ensure_particle_think_tokens();
         return particle_think_end;
     }
 

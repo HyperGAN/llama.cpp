@@ -318,6 +318,33 @@ void llm_graph_input_particle_strength::set_input(const llama_ubatch * ubatch) {
 
     std::vector<float> data(n_tokens);
     for (int64_t i = 0; i < n_tokens; ++i) {
+        // token-driven phase tracking: a think-end token moves every
+        // sequence it belongs to into the response phase, a think-start
+        // token back into thinking — applied before this token's own
+        // strength is chosen, so the </think> position itself already runs
+        // at response strength (matching the server's sample-time flip).
+        // The updated phase persists in the context's array, so later
+        // ubatches continue from it. This runs per token, so prompt chunks
+        // are dosed exactly at the marker positions too, for any consumer
+        // of the API, not just the server.
+        if (seq_thinking != nullptr && ubatch->token != nullptr &&
+            (think_start != LLAMA_TOKEN_NULL || think_end != LLAMA_TOKEN_NULL)) {
+            const llama_token tok = ubatch->token[i];
+            int8_t phase = -1;
+            if (tok == think_end) {
+                phase = 0;
+            } else if (tok == think_start) {
+                phase = 1;
+            }
+            if (phase >= 0) {
+                for (int32_t j = 0; j < ubatch->n_seq_id[i]; ++j) {
+                    const llama_seq_id seq_id = ubatch->seq_id[i][j];
+                    if (seq_id >= 0) {
+                        seq_thinking[seq_id] = (uint8_t) phase;
+                    }
+                }
+            }
+        }
         // without phase tracking, sequences are in the thinking phase (their
         // initial phase); with tracking, a token shared by several sequences
         // counts as thinking while any of its sequences is thinking
@@ -329,6 +356,11 @@ void llm_graph_input_particle_strength::set_input(const llama_ubatch * ubatch) {
                 break;
             }
         }
+        // note: a per-token strength of exactly 0 here is arithmetic, not
+        // structural — the delta is still computed for the whole ubatch and
+        // multiplied by 0 (bit-exact for finite deltas). The structural
+        // skip (no delta at all) applies only when both strengths are 0,
+        // decided once per graph in the builders.
         data[i] = thinking ? strength_thinking : strength_response;
     }
 
@@ -342,6 +374,8 @@ bool llm_graph_input_particle_strength::can_reuse(const llm_graph_params & param
     // only the token count and the phase source shape the graph
     res &= t->ne[1] == params.ubatch.n_tokens;
     res &= seq_thinking == params.particle_slider_seq_thinking;
+    res &= think_start == params.particle_slider_think_start;
+    res &= think_end   == params.particle_slider_think_end;
 
     return res;
 }
@@ -1835,6 +1869,8 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     cross            (params.cross),
     moe_cache        (params.moe_cache),
     particle_slider_seq_thinking (params.particle_slider_seq_thinking),
+    particle_slider_think_start  (params.particle_slider_think_start),
+    particle_slider_think_end    (params.particle_slider_think_end),
     hdmd             (model.hdmd.rot.empty() ? nullptr : &model.hdmd),
     layer_inp_dev    (params.layer_inp_dev),
     layer_inp_src    (params.layer_inp_src),
@@ -3068,7 +3104,8 @@ ggml_tensor * llm_graph_context::build_inp_pos() const {
 
 ggml_tensor * llm_graph_context::build_inp_particle_strength() const {
     auto inp = std::make_unique<llm_graph_input_particle_strength>(
-            cparams.particle_slider_thinking_strength, cparams.particle_slider_strength, particle_slider_seq_thinking);
+            cparams.particle_slider_thinking_strength, cparams.particle_slider_strength, particle_slider_seq_thinking,
+            particle_slider_think_start, particle_slider_think_end);
 
     auto & cur = inp->t;
 

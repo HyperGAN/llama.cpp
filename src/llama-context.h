@@ -144,6 +144,10 @@ struct llama_context {
     // llama_particle_slider_set_seq_thinking()
     void particle_slider_set_seq_thinking(llama_seq_id seq_id, bool thinking);
 
+    // HyperGAN: think-start/think-end tokens for token-driven phase tracking
+    // in the strength graph input; LLAMA_TOKEN_NULL disables a direction
+    void particle_slider_set_think_tokens(llama_token think_start, llama_token think_end);
+
     void set_adapters_lora(llama_adapter_lora ** adapters, size_t n_adapters, float * scales);
 
     bool adapters_lora_are_same(llama_adapter_lora ** adapters, size_t n_adapters, float * scales);
@@ -350,7 +354,13 @@ private:
     // sized n_seq_max, all sequences start in the thinking phase. Read by the
     // graph builder (via llm_graph_params) when a thinking/response strength
     // split is configured; written through particle_slider_set_seq_thinking()
-    std::vector<uint8_t> particle_slider_phase;
+    mutable std::vector<uint8_t> particle_slider_phase; // mutable: graph params (a const method) hands out the array the strength input updates
+
+    // HyperGAN: tokens that flip particle_slider_phase when they pass
+    // through process_ubatch() (prompt or generation); see
+    // llama_particle_slider_set_think_tokens()
+    llama_token particle_think_start = LLAMA_TOKEN_NULL;
+    llama_token particle_think_end   = LLAMA_TOKEN_NULL;
 
     llama_adapter_cvec_ptr  cvec;
     llama_adapter_loras_ptr loras;

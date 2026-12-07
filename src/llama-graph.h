@@ -224,8 +224,10 @@ public:
 // response phase of the sequence each token in the ubatch belongs to
 class llm_graph_input_particle_strength : public llm_graph_input_i {
 public:
-    llm_graph_input_particle_strength(float strength_thinking, float strength_response, const uint8_t * seq_thinking)
-        : strength_thinking(strength_thinking), strength_response(strength_response), seq_thinking(seq_thinking) {}
+    llm_graph_input_particle_strength(float strength_thinking, float strength_response, uint8_t * seq_thinking,
+                                      llama_token think_start = LLAMA_TOKEN_NULL, llama_token think_end = LLAMA_TOKEN_NULL)
+        : strength_thinking(strength_thinking), strength_response(strength_response), seq_thinking(seq_thinking),
+          think_start(think_start), think_end(think_end) {}
     virtual ~llm_graph_input_particle_strength() = default;
 
     void set_input(const llama_ubatch * ubatch) override;
@@ -236,7 +238,9 @@ public:
 
     const float    strength_thinking;
     const float    strength_response;
-    const uint8_t * seq_thinking; // per-seq phase (1 = thinking, 0 = response), owned by llama_context; nullptr = all thinking
+    uint8_t * seq_thinking; // per-seq phase (1 = thinking, 0 = response), owned by llama_context; nullptr = all thinking
+    const llama_token think_start; // token moving a sequence to the thinking phase (NULL = off)
+    const llama_token think_end;   // token moving a sequence to the response phase (NULL = off)
 };
 
 class llm_graph_input_pos_bucket : public llm_graph_input_i {
@@ -911,7 +915,9 @@ struct llm_graph_params {
     const llama_cross            * cross;
     const llama_moe_cache        * moe_cache;
 
-    const uint8_t * particle_slider_seq_thinking = nullptr; // HyperGAN: per-seq particle-slider phase array owned by llama_context (1 = thinking, 0 = response)
+    uint8_t * particle_slider_seq_thinking = nullptr; // HyperGAN: per-seq particle-slider phase array owned by llama_context (1 = thinking, 0 = response); the strength input updates it as think tokens pass
+    llama_token particle_slider_think_start = LLAMA_TOKEN_NULL; // HyperGAN: token that moves a sequence into the thinking phase (LLAMA_TOKEN_NULL = tracking off)
+    llama_token particle_slider_think_end   = LLAMA_TOKEN_NULL; // HyperGAN: token that moves a sequence into the response phase
 
     ggml_tensor * layer_inp_dev = nullptr; // own layer input device buffer (write)
     ggml_tensor * layer_inp_src = nullptr; // ctx_other's layer input device buffer (read)
@@ -1190,7 +1196,9 @@ struct llm_graph_context {
     const llama_cross            * cross;
     const llama_moe_cache        * moe_cache;
 
-    const uint8_t * particle_slider_seq_thinking = nullptr; // HyperGAN: see llm_graph_params
+    uint8_t * particle_slider_seq_thinking = nullptr; // HyperGAN: see llm_graph_params
+    llama_token particle_slider_think_start = LLAMA_TOKEN_NULL;
+    llama_token particle_slider_think_end   = LLAMA_TOKEN_NULL;
 
     const llama_hadamard * hdmd;
 

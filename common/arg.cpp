@@ -2994,7 +2994,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ));
     add_opt(common_arg(
         {"--particle-slider-strength"}, "N",
-        string_format("strength of the particle slider (default: %.2f); 0 = base-exact, the delta is not computed", (double) params.particle_slider_strength),
+        "strength of the particle slider (default: the sidecar's native strength); 0 = base-exact, the delta is not computed",
         [](common_params & params, const std::string & value) {
             params.particle_slider_strength = std::stof(value);
         }

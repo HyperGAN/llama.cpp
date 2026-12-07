@@ -291,12 +291,20 @@ llama_context::llama_context(
         cparams.causal_attn = params.attention_type == LLAMA_ATTENTION_TYPE_CAUSAL;
     }
 
+    // HyperGAN: resolve the response strength — exactly -1 means "unset" and
+    // falls back to the sidecar's recorded native strength (0 when no slider
+    // is loaded), so omitting the flag can neither overdose nor silently
+    // disable the slider
     cparams.particle_slider_strength = params.particle_slider_strength;
+    if (cparams.particle_slider_strength == -1.0f) {
+        cparams.particle_slider_strength = model.particle_slider.loaded
+            ? model.particle_slider.default_strength : 0.0f;
+    }
 
     // HyperGAN: resolve the thinking-phase strength — a negative value means
-    // "unset" and defaults to the response strength (no split, today's behavior)
+    // "unset" and defaults to the response strength (no split)
     cparams.particle_slider_thinking_strength = params.particle_slider_thinking_strength >= 0.0f
-        ? params.particle_slider_thinking_strength : params.particle_slider_strength;
+        ? params.particle_slider_thinking_strength : cparams.particle_slider_strength;
 
     // HyperGAN: every sequence starts in the thinking phase
     particle_slider_phase.assign(cparams.n_seq_max, 1);
@@ -1699,6 +1707,11 @@ bool llama_context::supports_state_row() const {
 
 void llama_context::set_nextn_layer_offset(int32_t offset) {
     cparams.nextn_layer_offset = offset;
+}
+
+void llama_context::particle_slider_set_think_tokens(llama_token think_start, llama_token think_end) {
+    particle_think_start = think_start;
+    particle_think_end   = think_end;
 }
 
 void llama_context::particle_slider_set_seq_thinking(llama_seq_id seq_id, bool thinking) {
@@ -3130,6 +3143,8 @@ llm_graph_params llama_context::graph_params(
         /*.cross       =*/ &cross,
         /*.moe_cache   =*/ moe_cache.get(),
         /*.particle_slider_seq_thinking =*/ particle_slider_phase.data(),
+        /*.particle_slider_think_start  =*/ particle_think_start,
+        /*.particle_slider_think_end    =*/ particle_think_end,
         /*.layer_inp_dev =*/ layer_inp_dev,
         /*.layer_inp_src =*/ supports_embd_row() ? cparams.ctx_other->get_layer_inp_dev() : nullptr,
         /*.h_nextn_dev   =*/ cparams.embeddings_nextn_dev ? h_nextn_dev : nullptr,
@@ -4487,7 +4502,7 @@ llama_context_params llama_context_default_params() {
         /*.yarn_beta_fast              =*/ -1.0f,
         /*.yarn_beta_slow              =*/ -1.0f,
         /*.yarn_orig_ctx               =*/ 0,
-        /*.particle_slider_strength    =*/ 0.0f,
+        /*.particle_slider_strength    =*/ -1.0f,
         /*.particle_slider_thinking_strength =*/ -1.0f,
         /*.cb_eval                     =*/ nullptr,
         /*.cb_eval_user_data           =*/ nullptr,
@@ -4730,6 +4745,10 @@ void llama_set_causal_attn(llama_context * ctx, bool causal_attn) {
 
 void llama_particle_slider_set_seq_thinking(llama_context * ctx, llama_seq_id seq_id, bool thinking) {
     ctx->particle_slider_set_seq_thinking(seq_id, thinking);
+}
+
+void llama_particle_slider_set_think_tokens(llama_context * ctx, llama_token think_start, llama_token think_end) {
+    ctx->particle_slider_set_think_tokens(think_start, think_end);
 }
 
 bool llama_get_causal_attn(const llama_context * ctx) {
