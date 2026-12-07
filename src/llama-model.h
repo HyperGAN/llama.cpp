@@ -835,24 +835,39 @@ struct llama_rope_params {
 //
 
 struct llama_particle_slider_branch {
-    ggml_tensor * down_w = nullptr;              // [in, 8]  (no bias)
+    int32_t layer = -1;  // transformer layer this branch binds to
+    int32_t proj  = -1;  // 0=q, 1=k, 2=v, 3=o (full attention),
+                         // 4=linear in_proj_qkv, 5=linear out_proj
+
+    ggml_tensor * down_w = nullptr;              // [in, rank]  (no bias)
     ggml_tensor * router_w[4] = {};              // 8 -> 16 -> 16 -> 16 -> 4
     ggml_tensor * router_b[4] = {};
     ggml_tensor * net_w[4]    = {};              // 12 -> 48 -> 48 -> 48 -> 8
     ggml_tensor * net_b[4]    = {};
-    ggml_tensor * up_w = nullptr;                // [8, out] (no bias)
+    ggml_tensor * up_w = nullptr;                // [rank, out] (no bias)
 };
 
 struct llama_particle_slider {
     bool        loaded           = false;
-    int32_t     layer            = -1;    // transformer layer the slider applies to
+    int32_t     layer            = -1;    // v1 single target layer (-1 for multi-layer formats)
     float       default_strength = 0.0f;  // native strength recorded in the sidecar
-    std::string format;                   // e.g. "text-vibe-routed-v2"
+    std::string format;                   // "text-vibe-routed-v2" or "text-vibe-anima-2b-v2"
 
-    ggml_tensor * particles   = nullptr;  // [4, 128] shared particle bank (ggml layout)
-    ggml_tensor * particles_t = nullptr;  // [128, 4] the same bank, transposed for the z mix
+    int64_t     n_particles      = 0;     // bank rows (128 v1, 256 anima-2b)
+    int64_t     particle_dim     = 0;     // bank width (4 in both formats)
+    float       branch_scale     = 1.0f;  // per-branch gain baked into the delta
+                                          // (anima-2b: alpha/rank = 0.5; v1: 1.0)
 
-    llama_particle_slider_branch branches[4]; // q, k, v, o (sidecar branch order)
+    ggml_tensor * particles   = nullptr;  // [particle_dim, n_particles] shared bank (ggml layout)
+    ggml_tensor * particles_t = nullptr;  // [n_particles, particle_dim] the same bank, transposed
+
+    std::vector<llama_particle_slider_branch> branches; // sidecar branch order
+    std::map<std::pair<int32_t, int32_t>, size_t> branch_map; // (layer, proj) -> branches index
+
+    const llama_particle_slider_branch * find_branch(int32_t l, int32_t p) const {
+        const auto it = branch_map.find({l, p});
+        return it == branch_map.end() ? nullptr : &branches[it->second];
+    }
 
     ggml_context_ptr        ctx;
     ggml_backend_buffer_ptr buf;

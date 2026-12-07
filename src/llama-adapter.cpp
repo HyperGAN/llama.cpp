@@ -529,10 +529,20 @@ const llama_token * llama_adapter_get_alora_invocation_tokens(const llama_adapte
 //
 // particle slider (HyperGAN)
 //
-// Loads a routed ParticleGAN slider from a GGUF sidecar produced by
-// convert_particle_slider_to_gguf.py. The tensors are placed on the buffer
-// type of the target layer, so the graph ops run on the same device as the
-// attention projections they modulate.
+// Loads a routed ParticleGAN slider from a GGUF sidecar. Two formats:
+//
+//   "text-vibe-routed-v2"    (convert_particle_slider_to_gguf.py)
+//                            one shared [128, 4] particle bank and four routed
+//                            branches (q/k/v/o) on a single transformer layer.
+//   "text-vibe-anima-2b-v2"  (convert_particle_slider_anima2b_to_gguf.py)
+//                            one shared [256, 4] particle bank and one routed
+//                            branch per target projection across all layers
+//                            (q/k/v/o on full-attention layers, in_proj_qkv /
+//                            out_proj on linear-attention layers), each branch
+//                            carrying the anima-2b alpha/rank gain.
+//
+// The tensors are placed on a device buffer type of the model, so the graph
+// ops run on the same device as the projections they modulate.
 //
 
 bool llama_particle_slider::load(llama_model & model, const char * path) {
@@ -568,26 +578,91 @@ bool llama_particle_slider::load(llama_model & model, const char * path) {
         const int id = gguf_find_key(ctx_gguf.get(), key.c_str());
         return id < 0 ? 0.0f : gguf_get_val_f32(ctx_gguf.get(), id);
     };
+    auto get_kv_u32 = [&](const std::string & key, uint32_t fallback) -> uint32_t {
+        const int id = gguf_find_key(ctx_gguf.get(), key.c_str());
+        return id < 0 ? fallback : gguf_get_val_u32(ctx_gguf.get(), id);
+    };
 
     format = get_kv_str("particle_slider.format");
-    if (format != "text-vibe-routed-v2") {
-        LLAMA_LOG_ERROR("%s: unsupported particle slider format '%s' (expected 'text-vibe-routed-v2')\n", __func__, format.c_str());
+    const bool v1 = format == "text-vibe-routed-v2";
+    const bool v2 = format == "text-vibe-anima-2b-v2";
+    if (!v1 && !v2) {
+        LLAMA_LOG_ERROR("%s: unsupported particle slider format '%s' (expected 'text-vibe-routed-v2' or 'text-vibe-anima-2b-v2')\n", __func__, format.c_str());
         return false;
     }
 
-    {
+    default_strength = get_kv_f32("particle_slider.default_strength");
+
+    // branch plan: the (layer, projection) each sidecar branch binds to, in
+    // sidecar branch order. projection kinds: 0=q, 1=k, 2=v, 3=o (full
+    // attention), 4=linear in_proj_qkv, 5=linear out_proj.
+    struct branch_plan { int32_t layer; int32_t proj; };
+    std::vector<branch_plan> plan;
+
+    if (v1) {
         const int id = gguf_find_key(ctx_gguf.get(), "particle_slider.target_layer");
         if (id < 0) {
             LLAMA_LOG_ERROR("%s: particle slider sidecar has no 'particle_slider.target_layer'\n", __func__);
             return false;
         }
         layer = (int32_t) gguf_get_val_u32(ctx_gguf.get(), id);
-    }
-    default_strength = get_kv_f32("particle_slider.default_strength");
+        if (layer < 0 || layer >= (int32_t) model.hparams.n_layer()) {
+            LLAMA_LOG_ERROR("%s: particle slider target layer %d is out of range [0, %u)\n", __func__, layer, model.hparams.n_layer());
+            return false;
+        }
+        for (int32_t p = 0; p < 4; p++) {
+            plan.push_back({layer, p});
+        }
+        branch_scale = 1.0f;
+    } else {
+        layer = -1;
+        const uint32_t rank  = get_kv_u32("particle_slider.rank", 16);
+        const float    alpha = get_kv_f32("particle_slider.alpha");
+        if (rank == 0 || alpha == 0.0f) {
+            LLAMA_LOG_ERROR("%s: anima-2b sidecar lacks a valid 'particle_slider.rank'/'particle_slider.alpha'\n", __func__);
+            return false;
+        }
+        branch_scale = alpha / (float) rank;
 
-    if (layer < 0 || layer >= (int32_t) model.hparams.n_layer()) {
-        LLAMA_LOG_ERROR("%s: particle slider target layer %d is out of range [0, %u)\n", __func__, layer, model.hparams.n_layer());
-        return false;
+        const int id = gguf_find_key(ctx_gguf.get(), "particle_slider.targets");
+        if (id < 0 || gguf_get_kv_type(ctx_gguf.get(), id) != GGUF_TYPE_ARRAY ||
+            gguf_get_arr_type(ctx_gguf.get(), id) != GGUF_TYPE_STRING) {
+            LLAMA_LOG_ERROR("%s: anima-2b sidecar has no 'particle_slider.targets' string array\n", __func__);
+            return false;
+        }
+        const size_t n_targets = gguf_get_arr_n(ctx_gguf.get(), id);
+        const uint32_t branch_count = get_kv_u32("particle_slider.branch_count", (uint32_t) n_targets);
+        if (branch_count != n_targets || n_targets == 0) {
+            LLAMA_LOG_ERROR("%s: anima-2b sidecar branch_count %u does not match %zu targets\n", __func__, branch_count, n_targets);
+            return false;
+        }
+        for (size_t i = 0; i < n_targets; i++) {
+            const std::string t = gguf_get_arr_str(ctx_gguf.get(), id, i);
+            int32_t bl = -1, bp = -1;
+            bool ok_parse = false;
+            if (t.rfind("layers.", 0) == 0) {
+                const size_t dot = t.find('.', 7);
+                if (dot != std::string::npos) {
+                    try {
+                        bl = (int32_t) std::stoi(t.substr(7, dot - 7));
+                    } catch (...) {
+                        bl = -1;
+                    }
+                    const std::string rest = t.substr(dot + 1);
+                    if      (rest == "self_attn.q_proj")        { bp = 0; ok_parse = true; }
+                    else if (rest == "self_attn.k_proj")        { bp = 1; ok_parse = true; }
+                    else if (rest == "self_attn.v_proj")        { bp = 2; ok_parse = true; }
+                    else if (rest == "self_attn.o_proj")        { bp = 3; ok_parse = true; }
+                    else if (rest == "linear_attn.in_proj_qkv") { bp = 4; ok_parse = true; }
+                    else if (rest == "linear_attn.out_proj")    { bp = 5; ok_parse = true; }
+                }
+            }
+            if (!ok_parse || bl < 0 || bl >= (int32_t) model.hparams.n_layer()) {
+                LLAMA_LOG_ERROR("%s: anima-2b sidecar target '%s' is not a known Qwen4 projection\n", __func__, t.c_str());
+                return false;
+            }
+            plan.push_back({bl, bp});
+        }
     }
 
     // tensors of the sidecar (metadata only at this point)
@@ -600,8 +675,9 @@ bool llama_particle_slider::load(llama_model & model, const char * path) {
         return it == tensors.end() ? nullptr : it->second;
     };
 
-    // device context on the target layer's buffer type
-    const ggml_backend_buffer_type_t buft = model.select_buft(layer);
+    // device context on a model buffer type (single-device serving: every
+    // layer's projections live on the same backend as layer 0's here)
+    const ggml_backend_buffer_type_t buft = model.select_buft(v1 ? layer : 0);
 
     ggml_context * ctx_dev = nullptr;
     {
@@ -636,8 +712,12 @@ bool llama_particle_slider::load(llama_model & model, const char * path) {
     particles = dup_tensor("particles");
     ok &= particles != nullptr;
 
-    for (int b = 0; b < 4 && ok; b++) {
-        llama_particle_slider_branch & br = branches[b];
+    branches.clear();
+    branch_map.clear();
+    for (size_t b = 0; b < plan.size() && ok; b++) {
+        llama_particle_slider_branch br;
+        br.layer = plan[b].layer;
+        br.proj  = plan[b].proj;
         const std::string prefix = "branches." + std::to_string(b);
         br.down_w = dup_tensor(prefix + ".down.weight");
         br.up_w   = dup_tensor(prefix + ".up.weight");
@@ -652,66 +732,106 @@ bool llama_particle_slider::load(llama_model & model, const char * path) {
         for (int j = 0; j < 4; j++) {
             ok &= br.router_w[j] && br.router_b[j] && br.net_w[j] && br.net_b[j];
         }
+        if (!ok) {
+            return false;
+        }
+        const auto key = std::make_pair(br.layer, br.proj);
+        if (branch_map.count(key)) {
+            LLAMA_LOG_ERROR("%s: particle slider binds layer %d projection %d twice\n", __func__, br.layer, br.proj);
+            return false;
+        }
+        branch_map[key] = branches.size();
+        branches.push_back(br);
     }
     if (!ok) {
+        return false;
+    }
+
+    // bank geometry, from the tensor itself: ggml layout [particle_dim, n_particles]
+    particle_dim = particles->ne[0];
+    n_particles  = particles->ne[1];
+    if (particles->type != GGML_TYPE_F32 || particle_dim <= 0 || n_particles <= 0) {
+        LLAMA_LOG_ERROR("%s: particle slider 'particles' has unexpected type/shape\n", __func__);
+        return false;
+    }
+    if (v2 && get_kv_u32("particle_slider.particle_dim", (uint32_t) particle_dim) != (uint32_t) particle_dim) {
+        LLAMA_LOG_ERROR("%s: anima-2b sidecar particle_dim metadata disagrees with the bank tensor\n", __func__);
         return false;
     }
 
     // the z mix needs the bank in the opposite orientation; keep a transposed copy
-    particles_t = ggml_new_tensor_2d(ctx_dev, GGML_TYPE_F32, 128, 4);
+    particles_t = ggml_new_tensor_2d(ctx_dev, GGML_TYPE_F32, n_particles, particle_dim);
     ggml_set_name(particles_t, "particles_t");
 
-    // shape validation
-    auto expect_dims = [&](const ggml_tensor * t, std::initializer_list<int64_t> ne, const char * what) -> bool {
-        if (t->type != GGML_TYPE_F32 || (size_t) ggml_n_dims(t) != ne.size()) {
-            LLAMA_LOG_ERROR("%s: particle slider tensor '%s' has unexpected type/shape\n", __func__, what);
+    // shape validation: the MLP shapes must be self-consistent with the bank
+    // and the branch rank (this covers both formats' geometries)
+    for (size_t b = 0; b < branches.size(); b++) {
+        const llama_particle_slider_branch & br = branches[b];
+        const int64_t rank_r = br.down_w->ne[1];
+        const int64_t rw     = br.router_w[0]->ne[1];
+        const int64_t bw     = br.net_w[0]->ne[1];
+        ok &= br.down_w->type == GGML_TYPE_F32 && br.up_w->type == GGML_TYPE_F32;
+        ok &= br.up_w->ne[0] == rank_r;
+        ok &= br.router_w[0]->ne[0] == rank_r && br.router_w[0]->ne[1] == rw;
+        ok &= br.router_w[1]->ne[0] == rw && br.router_w[1]->ne[1] == rw;
+        ok &= br.router_w[2]->ne[0] == rw && br.router_w[2]->ne[1] == rw;
+        ok &= br.router_w[3]->ne[0] == rw && br.router_w[3]->ne[1] == particle_dim;
+        ok &= br.net_w[0]->ne[0] == rank_r + particle_dim && br.net_w[0]->ne[1] == bw;
+        ok &= br.net_w[1]->ne[0] == bw && br.net_w[1]->ne[1] == bw;
+        ok &= br.net_w[2]->ne[0] == bw && br.net_w[2]->ne[1] == bw;
+        ok &= br.net_w[3]->ne[0] == bw && br.net_w[3]->ne[1] == rank_r;
+        for (int j = 0; j < 4; j++) {
+            ok &= br.router_b[j]->type == GGML_TYPE_F32 && br.net_b[j]->type == GGML_TYPE_F32;
+        }
+        ok &= br.router_b[0]->ne[0] == rw && br.router_b[1]->ne[0] == rw &&
+              br.router_b[2]->ne[0] == rw && br.router_b[3]->ne[0] == particle_dim;
+        ok &= br.net_b[0]->ne[0] == bw && br.net_b[1]->ne[0] == bw &&
+              br.net_b[2]->ne[0] == bw && br.net_b[3]->ne[0] == rank_r;
+        if (v2) {
+            ok &= rank_r == (int64_t) get_kv_u32("particle_slider.rank", 16);
+        }
+        if (!ok) {
+            LLAMA_LOG_ERROR("%s: particle slider branch %zu has unexpected tensor shapes\n", __func__, b);
             return false;
-        }
-        size_t i = 0;
-        for (const int64_t v : ne) {
-            if (t->ne[i++] != v) {
-                LLAMA_LOG_ERROR("%s: particle slider tensor '%s' has unexpected shape\n", __func__, what);
-                return false;
-            }
-        }
-        return true;
-    };
-
-    ok &= expect_dims(particles, {4, 128}, "particles");
-    {
-        static constexpr int64_t router_dims[4][2] = { {8, 16}, {16, 16}, {16, 16}, {16, 4} };
-        static constexpr int64_t net_dims[4][2]    = { {12, 48}, {48, 48}, {48, 48}, {48, 8} };
-        for (int b = 0; b < 4; b++) {
-            const llama_particle_slider_branch & br = branches[b];
-            ok &= br.down_w->type == GGML_TYPE_F32 && br.down_w->ne[1] == 8;
-            ok &= br.up_w->type   == GGML_TYPE_F32 && br.up_w->ne[0]   == 8;
-            for (int j = 0; j < 4; j++) {
-                ok &= expect_dims(br.router_w[j], {router_dims[j][0], router_dims[j][1]}, br.router_w[j]->name);
-                ok &= expect_dims(br.router_b[j], {router_dims[j][1]}, br.router_b[j]->name);
-                ok &= expect_dims(br.net_w[j],    {net_dims[j][0],    net_dims[j][1]},    br.net_w[j]->name);
-                ok &= expect_dims(br.net_b[j],    {net_dims[j][1]},    br.net_b[j]->name);
-            }
         }
     }
 
-    // the branches must line up with the target layer's projections of this model
-    {
-        const llama_layer & ml = model.layers[layer];
-        if (!ml.wq || !ml.wk || !ml.wv || !ml.wo) {
-            LLAMA_LOG_ERROR("%s: target layer %d has no attention projections\n", __func__, layer);
+    // the branches must line up with the bound projections of this model
+    for (size_t b = 0; b < branches.size(); b++) {
+        const llama_particle_slider_branch & br = branches[b];
+        const llama_layer & ml = model.layers[br.layer];
+        const ggml_tensor * host = nullptr;
+        int64_t host_out = -1;
+        switch (br.proj) {
+            case 0: host = ml.wq; break;
+            case 1: host = ml.wk; break;
+            case 2: host = ml.wv; break;
+            case 3: host = ml.wo; break;
+            case 4: {
+                host = ml.wqkv_z ? ml.wqkv_z : ml.wqkv;
+                if (host) {
+                    host_out = ml.wqkv_z
+                        ? host->ne[1] - model.hparams.ssm_d_state * model.hparams.ssm_dt_rank
+                        : host->ne[1];
+                }
+                break;
+            }
+            case 5: host = ml.ssm_out; break;
+            default: break;
+        }
+        if (!host) {
+            LLAMA_LOG_ERROR("%s: particle slider branch %zu binds layer %d projection %d, which this model does not have\n",
+                    __func__, b, br.layer, br.proj);
             return false;
         }
-        const ggml_tensor * proj[4] = { ml.wq, ml.wk, ml.wv, ml.wo };
-        for (int b = 0; b < 4; b++) {
-            if (branches[b].down_w->ne[0] != proj[b]->ne[0] || branches[b].up_w->ne[1] != proj[b]->ne[1]) {
-                LLAMA_LOG_ERROR("%s: particle slider branch %d does not match layer %d projection '%s' shape\n",
-                        __func__, b, layer, proj[b]->name);
-                return false;
-            }
+        if (host_out < 0) {
+            host_out = host->ne[1];
         }
-    }
-    if (!ok) {
-        return false;
+        if (br.down_w->ne[0] != host->ne[0] || br.up_w->ne[1] != host_out) {
+            LLAMA_LOG_ERROR("%s: particle slider branch %zu does not match layer %d projection '%s' shape\n",
+                    __func__, b, br.layer, host->name);
+            return false;
+        }
     }
 
     // allocate the device buffer
@@ -750,10 +870,10 @@ bool llama_particle_slider::load(llama_model & model, const char * path) {
             return false;
         }
         const float * src = (const float *) read_buf.data();
-        std::vector<float> transposed(128*4);
-        for (int64_t d = 0; d < 4; d++) {
-            for (int64_t p = 0; p < 128; p++) {
-                transposed[p + 128*d] = src[d + 4*p];
+        std::vector<float> transposed((size_t) (n_particles * particle_dim));
+        for (int64_t d = 0; d < particle_dim; d++) {
+            for (int64_t p = 0; p < n_particles; p++) {
+                transposed[p + n_particles*d] = src[d + particle_dim*p];
             }
         }
         ggml_backend_tensor_set(particles_t, transposed.data(), 0, transposed.size()*sizeof(float));
@@ -761,9 +881,10 @@ bool llama_particle_slider::load(llama_model & model, const char * path) {
 
     loaded = true;
 
-    LLAMA_LOG_INFO("%s: loaded particle slider from '%s': format %s, layer %d, native strength %.3f, %.2f MiB on %s\n",
-            __func__, path, format.c_str(), layer, default_strength,
+    LLAMA_LOG_INFO("%s: loaded particle slider from '%s': format %s, %zu branches, native strength %.3f, %.2f MiB on %s\n",
+            __func__, path, format.c_str(), branches.size(), default_strength,
             ggml_backend_buffer_get_size(buf.get())/1024.0/1024.0, ggml_backend_buffer_name(buf.get()));
 
     return true;
 }
+
