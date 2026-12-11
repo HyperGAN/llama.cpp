@@ -67,8 +67,11 @@ llama-server -m Qwen4-35B-A3B-UD-Q4_K_M.gguf \
 ```
 
 - `--particle-slider <file>`: GGUF sidecar to load with the model.
-- `--particle-slider-strength <f>`: server-wide strength (common default
-  1.25, kvothe's native strength). `0` = base-exact.
+- `--particle-slider-strength <f>`: server-wide strength. For a calibrated
+  sidecar it is relative to the searched alpha (unset = 1.0 = the searched
+  best); for a legacy sidecar it is the raw dose (unset = the recorded native
+  strength, 1.25 for the original kvothe). `0` = base-exact. See "Alpha
+  calibration" below.
 - `--particle-slider-thinking-strength <f>`: thinking-phase strength for
   the split described below. Unset (the default) it resolves to
   `--particle-slider-strength`, which is exactly the pre-split behavior.
@@ -254,3 +257,36 @@ Two methodological findings from the proof runs (artifacts in
 
 The seat on :8300 was not touched; it still runs the pre-split build at
 a global 0.6875.
+
+## Alpha calibration (2026-12-11)
+
+A slider's fit searches for the serving alpha that gives the best gain, and
+the published slider.safetensors records it (`alpha` plus `alpha_detail`,
+format `alpha-calibration-v1`, in HyperGAN/particle-sliders core
+`particle_sliders.calibration`). Both converters copy it into the sidecar:
+
+    particle_slider.alpha_searched      = <searched alpha>   (f32)
+    particle_slider.alpha_confirmation  = passed | failed | mixed | not-run
+    particle_slider.alpha_detail        = <the alpha_detail JSON>
+    particle_slider.default_strength    = <searched alpha>   (older binaries)
+
+When `alpha_searched` is present, strengths are **relative**: the runtime
+serves `dose = strength * alpha_searched`, so `--particle-slider-strength 1.0`
+and no flag at all both serve the searched best (this fixes bug-hunt C1,
+where omitting the flag served the raw native strength). The thinking
+strength scales the same way. The alpha is never folded into the weights.
+
+A sidecar without `alpha_searched` is **legacy**: strengths stay raw doses,
+unset falls back to `default_strength` exactly as before, and the loader
+prints an `UNCALIBRATED PARTICLE SLIDER` banner. The converters print the
+same banner, and the anima2b converter refuses `--default-strength` for a
+calibrated artifact. `particle_slider.alpha` (anima2b) is the adapter's
+internal gain and is unrelated.
+
+Convert the published slider.safetensors, not the RAW trained.safetensors.
+To calibrate an older published file without retraining:
+
+    python -m particle_sliders.calibration stamp slider.safetensors out.safetensors \
+        --from-text-fit <fit dir> --confirmation mixed
+
+Test: `python3 tests/test_particle_slider_calibration.py`.

@@ -850,7 +850,9 @@ struct llama_particle_slider_branch {
 struct llama_particle_slider {
     bool        loaded           = false;
     int32_t     layer            = -1;    // v1 single target layer (-1 for multi-layer formats)
-    float       default_strength = 0.0f;  // native strength recorded in the sidecar
+    float       default_strength = 0.0f;  // native strength recorded in the sidecar (legacy sidecars)
+    bool        calibrated       = false; // sidecar records the fit's searched serving alpha
+    float       alpha_searched   = 1.0f;  // searched serving alpha: strength 1.0 serves this raw dose
     std::string format;                   // "text-vibe-routed-v2" or "text-vibe-anima-2b-v2"
 
     int64_t     n_particles      = 0;     // bank rows (128 v1, 256 anima-2b)

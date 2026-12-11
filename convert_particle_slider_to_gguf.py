@@ -13,12 +13,16 @@ one shared [128, 4] particle bank plus four routed branches (q/k/v/o), each
     out   = proj_out + strength * delta
 
 The GGUF sidecar keeps the artifact's tensor names verbatim and records the
-format, the target layer (parsed from the artifact's targets) and the native
-strength (the artifact's alpha) as metadata:
+format, the target layer (parsed from the artifact's targets) and, for a
+calibrated artifact (one whose text_vibe record has alpha_detail), the searched
+serving alpha. The runtime then serves dose = strength * alpha_searched, so
+strength 1.0 is the searched best. A legacy artifact keeps its top-level alpha
+as a raw native default and the converter warns that it is uncalibrated:
 
     general.type                      = "particle_slider"
     particle_slider.format            = "text-vibe-routed-v2"
     particle_slider.target_layer      = 39
+    particle_slider.alpha_searched    = 1.25   (calibrated artifacts only)
     particle_slider.default_strength  = 1.25
     particle_slider.targets           = "layers.39.self_attn.q_proj,..."
     particle_slider.source_model      = "qwen-4-35b-a3b"
@@ -42,6 +46,8 @@ except ImportError:
     import gguf
 
 from safetensors import safe_open
+
+from particle_slider_calibration import write_calibration
 
 logger = logging.getLogger("convert_particle_slider_to_gguf")
 
@@ -111,7 +117,9 @@ def main() -> None:
     writer.add_name(f"particle slider layer {layer} ({source_model or 'unknown model'})")
     writer.add_string("particle_slider.format", fmt)
     writer.add_uint32("particle_slider.target_layer", layer)
-    writer.add_float32("particle_slider.default_strength", alpha)
+    # Legacy exports serve their top-level alpha as a raw default, as before.
+    writer.add_float32("particle_slider.default_strength",
+                       write_calibration(writer, text_vibe, args.artifact, legacy_default=alpha))
     writer.add_string("particle_slider.targets", ",".join(str(t) for t in targets))
     if source_model:
         writer.add_string("particle_slider.source_model", source_model)
