@@ -17,11 +17,15 @@ fp32, with host projection input x:
 
 The GGUF sidecar keeps the artifact's tensor names verbatim and records the
 format, the ordered target list (branch i binds targets[i]), the geometry and
-the serving default strength (1.0, the formulation panel's primary strength):
+the fit's searched serving alpha (particle_sliders.calibration). With it the
+runtime serves dose = strength * alpha_searched, so strength 1.0 (and no flag)
+is the searched best. ``particle_slider.alpha`` below is the adapter's internal
+gain, a different quantity:
 
     general.type                      = "particle_slider"
     particle_slider.format            = "text-vibe-anima-2b-v2"
-    particle_slider.default_strength  = 1.0
+    particle_slider.alpha_searched    = 3.03125   (calibrated artifacts only)
+    particle_slider.default_strength  = 3.03125   (= alpha_searched; legacy: --default-strength)
     particle_slider.branch_count      = 100
     particle_slider.targets           = ["layers.0.linear_attn.in_proj_qkv", ...]
     particle_slider.rank              = 16
@@ -30,7 +34,10 @@ the serving default strength (1.0, the formulation panel's primary strength):
     particle_slider.source_model      = "qwen-4-35b-a3b"
 
 Usage:
-    python3 convert_particle_slider_anima2b_to_gguf.py [--outfile kvothe2.gguf] trained.safetensors
+    python3 convert_particle_slider_anima2b_to_gguf.py [--outfile kvothe2.gguf] slider.safetensors
+
+Convert the published slider.safetensors, which carries the calibration. A RAW
+trained.safetensors converts as an uncalibrated legacy sidecar, with a warning.
 """
 
 import argparse
@@ -49,6 +56,8 @@ except ImportError:
 
 from safetensors import safe_open
 
+from particle_slider_calibration import write_calibration
+
 logger = logging.getLogger("convert_particle_slider_anima2b")
 
 MLP_STEPS = (0, 2, 4, 6)
@@ -66,11 +75,12 @@ def branch_tensor_names(b: int) -> list[str]:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("artifact", type=Path, help="path to trained.safetensors")
+    parser.add_argument("artifact", type=Path, help="path to slider.safetensors (or a legacy trained.safetensors)")
     parser.add_argument("--outfile", type=Path, default=None,
                         help="output GGUF path (default: <artifact stem>.gguf next to the artifact)")
-    parser.add_argument("--default-strength", type=float, default=1.0,
-                        help="serving default strength recorded in the sidecar (default 1.0)")
+    parser.add_argument("--default-strength", type=float, default=None,
+                        help="raw default strength for an UNCALIBRATED legacy artifact (default 1.0); "
+                             "calibrated artifacts serve their searched alpha and refuse this flag")
     args = parser.parse_args()
 
     logging.basicConfig(level=logging.INFO)
@@ -138,12 +148,18 @@ def main() -> None:
             if nw.shape != net_w_shapes[j] or nb.shape != (net_w_shapes[j][0],):
                 raise ValueError(f"branch {b} net step {idx}: {nw.shape} / {nb.shape}")
 
+    if args.default_strength is not None and "alpha_detail" in text_vibe:
+        raise ValueError("--default-strength applies to uncalibrated artifacts only; "
+                         "a calibrated slider serves its searched alpha at strength 1.0")
+
     writer = gguf.GGUFWriter(str(outfile), "particle_slider")
     writer.add_type(gguf.GGUFType.ADAPTER)
     writer.add_string("general.type", "particle_slider")
     writer.add_name(f"particle slider anima-2b ({source_model or 'unknown model'})")
     writer.add_string("particle_slider.format", fmt)
-    writer.add_float32("particle_slider.default_strength", float(args.default_strength))
+    legacy_default = 1.0 if args.default_strength is None else float(args.default_strength)
+    default_strength = write_calibration(writer, text_vibe, args.artifact, legacy_default=legacy_default)
+    writer.add_float32("particle_slider.default_strength", default_strength)
     writer.add_uint32("particle_slider.branch_count", n_branches)
     writer.add_array("particle_slider.targets", targets)
     writer.add_uint32("particle_slider.rank", rank)
@@ -168,7 +184,7 @@ def main() -> None:
 
     logger.info("wrote %s: %d tensors, %.2f MiB, %d branches, rank %d, alpha %.1f, default strength %.3f",
                 outfile, len(required), n_bytes / 1024 / 1024, n_branches, rank, alpha,
-                float(args.default_strength))
+                default_strength)
 
 
 if __name__ == "__main__":

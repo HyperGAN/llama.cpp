@@ -291,20 +291,34 @@ llama_context::llama_context(
         cparams.causal_attn = params.attention_type == LLAMA_ATTENTION_TYPE_CAUSAL;
     }
 
-    // HyperGAN: resolve the response strength — exactly -1 means "unset" and
-    // falls back to the sidecar's recorded native strength (0 when no slider
-    // is loaded), so omitting the flag can neither overdose nor silently
-    // disable the slider
-    cparams.particle_slider_strength = params.particle_slider_strength;
-    if (cparams.particle_slider_strength == -1.0f) {
-        cparams.particle_slider_strength = model.particle_slider.loaded
-            ? model.particle_slider.default_strength : 0.0f;
+    // HyperGAN: resolve the response and thinking strengths into raw doses.
+    //  - calibrated sidecar (particle_slider.alpha_searched): strengths are
+    //    relative, dose = strength * alpha_searched, and unset (-1) means 1.0,
+    //    the fit's searched best
+    //  - legacy sidecar: strengths are raw; unset falls back to the recorded
+    //    native strength, exactly as before
+    // 0 when no slider is loaded, so omitting the flag can neither overdose nor
+    // silently disable the slider. A negative thinking strength means "unset"
+    // and follows the response strength (no split).
+    {
+        const auto & slider = model.particle_slider;
+        const bool  calibrated = slider.loaded && slider.calibrated;
+        float response = params.particle_slider_strength;
+        if (response == -1.0f) {
+            response = !slider.loaded ? 0.0f : calibrated ? 1.0f : slider.default_strength;
+        }
+        const float thinking = params.particle_slider_thinking_strength >= 0.0f
+            ? params.particle_slider_thinking_strength : response;
+        const float alpha = calibrated ? slider.alpha_searched : 1.0f;
+        cparams.particle_slider_strength          = response * alpha;
+        cparams.particle_slider_thinking_strength = thinking * alpha;
+        if (slider.loaded) {
+            LLAMA_LOG_INFO("%s: particle slider strength %.4f (thinking %.4f)%s -> dose %.5f (thinking %.5f)\n",
+                    __func__, response, thinking,
+                    calibrated ? " relative to its searched alpha" : " raw (UNCALIBRATED sidecar)",
+                    cparams.particle_slider_strength, cparams.particle_slider_thinking_strength);
+        }
     }
-
-    // HyperGAN: resolve the thinking-phase strength — a negative value means
-    // "unset" and defaults to the response strength (no split)
-    cparams.particle_slider_thinking_strength = params.particle_slider_thinking_strength >= 0.0f
-        ? params.particle_slider_thinking_strength : cparams.particle_slider_strength;
 
     // HyperGAN: every sequence starts in the thinking phase
     particle_slider_phase.assign(cparams.n_seq_max, 1);

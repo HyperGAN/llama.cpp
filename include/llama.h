@@ -404,7 +404,7 @@ extern "C" {
         float    yarn_beta_slow;   // YaRN high correction dim
         uint32_t yarn_orig_ctx;    // YaRN original context size
 
-        float    particle_slider_strength; // [HyperGAN] strength of the model's particle slider; -1 = unset (the sidecar's native strength), 0 = skipped, base-exact
+        float    particle_slider_strength; // [HyperGAN] strength of the model's particle slider, relative to the sidecar's searched alpha when it records one (dose = strength * alpha); -1 = unset (1.0 for calibrated sidecars, the native strength for legacy ones), 0 = skipped, base-exact
         float    particle_slider_thinking_strength; // [HyperGAN] thinking-phase strength of the particle slider; negative = unset (defaults to particle_slider_strength, i.e. no split)
 
         ggml_backend_sched_eval_callback cb_eval;

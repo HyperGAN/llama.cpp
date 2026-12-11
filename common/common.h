@@ -559,7 +559,7 @@ struct common_params {
     std::vector<common_adapter_lora_info> lora_adapters; // lora adapter path with user defined scale
 
     std::string particle_slider;                  // HyperGAN: path to particle slider GGUF sidecar (empty = none)
-    float       particle_slider_strength = -1.0f; // HyperGAN: strength for --particle-slider (-1 = the sidecar's native strength)
+    float       particle_slider_strength = -1.0f; // HyperGAN: strength for --particle-slider, relative to its searched alpha (-1 = unset: 1.0, or a legacy sidecar's native strength)
     float       particle_slider_thinking_strength = -1.0f; // HyperGAN: thinking-phase strength for --particle-slider (-1 = same as --particle-slider-strength)
 
     std::vector<common_control_vector_load_info> control_vectors; // control vector with user defined scale

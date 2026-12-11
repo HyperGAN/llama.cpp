@@ -7,6 +7,7 @@
 #include <map>
 #include <cassert>
 #include <cerrno>
+#include <cmath>
 #include <cstring>
 #include <sstream>
 #include <stdexcept>
@@ -593,6 +594,28 @@ bool llama_particle_slider::load(llama_model & model, const char * path) {
 
     default_strength = get_kv_f32("particle_slider.default_strength");
 
+    // HyperGAN alpha calibration (particle_sliders.calibration): the fit's
+    // searched serving alpha. When present, strengths are relative to it, so
+    // strength 1.0 is the searched best. Without it the sidecar is legacy and
+    // strengths stay raw multipliers, exactly as before.
+    {
+        const int id = gguf_find_key(ctx_gguf.get(), "particle_slider.alpha_searched");
+        calibrated = id >= 0;
+        alpha_searched = calibrated ? gguf_get_val_f32(ctx_gguf.get(), id) : 1.0f;
+        if (calibrated && !(std::isfinite(alpha_searched) && alpha_searched > 0.0f)) {
+            LLAMA_LOG_ERROR("%s: particle slider searched alpha %f must be finite and positive\n", __func__, alpha_searched);
+            return false;
+        }
+        if (!calibrated) {
+            LLAMA_LOG_WARN("%s: ************************************************************\n", __func__);
+            LLAMA_LOG_WARN("%s: UNCALIBRATED PARTICLE SLIDER '%s'\n", __func__, path);
+            LLAMA_LOG_WARN("%s: the sidecar has no particle_slider.alpha_searched, so strengths are raw\n", __func__);
+            LLAMA_LOG_WARN("%s: doses and 1.0 may be far from the fit's best. Reconvert from a calibrated\n", __func__);
+            LLAMA_LOG_WARN("%s: slider.safetensors (python -m particle_sliders.calibration stamp ...).\n", __func__);
+            LLAMA_LOG_WARN("%s: ************************************************************\n", __func__);
+        }
+    }
+
     // branch plan: the (layer, projection) each sidecar branch binds to, in
     // sidecar branch order. projection kinds: 0=q, 1=k, 2=v, 3=o (full
     // attention), 4=linear in_proj_qkv, 5=linear out_proj.
@@ -907,8 +930,10 @@ bool llama_particle_slider::load(llama_model & model, const char * path) {
 
     loaded = true;
 
-    LLAMA_LOG_INFO("%s: loaded particle slider from '%s': format %s, %zu branches, native strength %.3f, %.2f MiB on %s\n",
-            __func__, path, format.c_str(), branches.size(), default_strength,
+    LLAMA_LOG_INFO("%s: loaded particle slider from '%s': format %s, %zu branches, %s %.5f, %.2f MiB on %s\n",
+            __func__, path, format.c_str(), branches.size(),
+            calibrated ? "searched alpha (strength 1.0)" : "uncalibrated native strength",
+            calibrated ? alpha_searched : default_strength,
             ggml_backend_buffer_get_size(buf.get())/1024.0/1024.0, ggml_backend_buffer_name(buf.get()));
 
     return true;
