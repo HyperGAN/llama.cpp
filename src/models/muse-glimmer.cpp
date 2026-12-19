@@ -55,6 +55,57 @@ void llama_model_muse_glimmer::load_arch_tensors(llama_model_loader &) {
     }
 }
 
+// HyperGAN: routed ParticleGAN slider delta for one branch, fp32 throughout.
+// x is the host projection's input ([in, n_tokens]); returns [out, n_tokens].
+// This is a verbatim copy of the static helper in inkling2.cpp / qwen4exp.cpp
+// (kept static per-file so the other graphs are untouched): Linear ->
+// LeakyReLU(0.2) x3 -> Linear MLPs, softmax routing over the shared particle
+// bank. Widths are read from the branch tensors, so both the v1 geometry
+// (rank 8, bank [128, 4]) and the rank-16 geometry (bank [256, 4],
+// alpha/rank branch gain) run through this one helper.
+static ggml_tensor * build_particle_slider_delta(
+        ggml_context * ctx0,
+        const llama_particle_slider & slider,
+        const llama_particle_slider_branch & br,
+        ggml_tensor * x) {
+
+    if (x->type != GGML_TYPE_F32) {
+        x = ggml_cast(ctx0, x, GGML_TYPE_F32);
+    }
+
+    auto mlp = [&](ggml_tensor * in, ggml_tensor * const * w, ggml_tensor * const * b) {
+        ggml_tensor * cur = in;
+        for (int i = 0; i < 4; i++) {
+            cur = ggml_add(ctx0, ggml_mul_mat(ctx0, w[i], cur), b[i]);
+            if (i < 3) {
+                cur = ggml_leaky_relu(ctx0, cur, 0.2f, false);
+            }
+        }
+        return cur;
+    };
+
+    ggml_tensor * h = ggml_mul_mat(ctx0, br.down_w, x); // [rank, n_tokens]
+
+    ggml_tensor * q = mlp(h, br.router_w, br.router_b); // [particle_dim, n_tokens]
+
+    // w = softmax(q @ particles^T / sqrt(particle_dim)); particles is
+    // [particle_dim, n_particles] in ggml layout
+    ggml_tensor * scores = ggml_scale(ctx0, ggml_mul_mat(ctx0, slider.particles, q),
+                                      1.0f / sqrtf((float) slider.particles->ne[0])); // [n_particles, n_tokens]
+    ggml_tensor * w      = ggml_soft_max(ctx0, scores);
+
+    ggml_tensor * z  = ggml_mul_mat(ctx0, slider.particles_t, w); // [particle_dim, n_tokens]
+    ggml_tensor * hz = ggml_concat(ctx0, h, z, 0);                // [rank + particle_dim, n_tokens]
+
+    ggml_tensor * m = mlp(hz, br.net_w, br.net_b); // [rank, n_tokens]
+
+    ggml_tensor * delta = ggml_mul_mat(ctx0, br.up_w, m); // [out, n_tokens]
+    if (slider.branch_scale != 1.0f) {
+        delta = ggml_scale(ctx0, delta, slider.branch_scale); // anima-2b alpha/rank gain
+    }
+    return delta;
+}
+
 llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
     : llm_graph_context(params) {
     const int64_t n_embd_head = hparams.n_embd_head_v();
@@ -74,6 +125,22 @@ llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
     auto * inp_attn = build_attn_inp_kv_iswa();
     ggml_tensor * inp_out_ids = build_inp_out_ids();
 
+    // HyperGAN: the particle slider applies at the projections its branches
+    // bind to (q/k/v/o of a layer, looked up by layer index — this graph has
+    // no loop indirection, so il is the physical layer the artifact was
+    // trained against). Scalar strength path only — this arch does not
+    // consume the thinking/response split
+    // (particle_slider_thinking_strength); a strength of 0 (or no slider)
+    // skips the delta entirely, keeping the base graph bit-exact. Same
+    // wiring as inkling2.
+    const llama_particle_slider & slider = model.particle_slider;
+    const float slider_strength = cparams.particle_slider_strength;
+    const bool  slider_active   = slider.loaded && slider_strength != 0.0f;
+
+    auto slider_apply = [&](ggml_tensor * proj, ggml_tensor * delta) {
+        return ggml_add(ctx0, proj, ggml_scale(ctx0, delta, slider_strength));
+    };
+
     const float kq_scale = 1.0f / sqrtf(float(n_embd_head));
 
     for (int il = 0; il < n_layer; ++il) {
@@ -90,8 +157,35 @@ llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
         {
             ggml_tensor * attn_inp = cur;  // save input for gate computation
 
+            const llama_particle_slider_branch * br_q = slider_active ? slider.find_branch(il, 0) : nullptr;
+            const llama_particle_slider_branch * br_k = slider_active ? slider.find_branch(il, 1) : nullptr;
+            const llama_particle_slider_branch * br_v = slider_active ? slider.find_branch(il, 2) : nullptr;
+            const llama_particle_slider_branch * br_o = slider_active ? slider.find_branch(il, 3) : nullptr;
+
             auto [Qcur, Kcur, Vcur] = build_qkv(model.layers[il], cur,
                     n_embd_head, n_head, n_head_kv, il);
+
+            // HyperGAN: deltas on the raw projection outputs, before
+            // QK-norm/rope (same point as inkling2). build_qkv returns the
+            // projections already reshaped to [n_embd_head, n_head(_kv),
+            // n_tokens]; the branch delta is [out, n_tokens], so reshape it
+            // the same way before adding. The branch input is attn_inp, the
+            // projections' shared (post-attn-norm) input.
+            if (br_q) {
+                ggml_tensor * d = build_particle_slider_delta(ctx0, slider, *br_q, attn_inp);
+                Qcur = slider_apply(Qcur, ggml_reshape_3d(ctx0, d, n_embd_head, n_head, n_tokens));
+                cb(Qcur, "Qcur_slider", il);
+            }
+            if (br_k) {
+                ggml_tensor * d = build_particle_slider_delta(ctx0, slider, *br_k, attn_inp);
+                Kcur = slider_apply(Kcur, ggml_reshape_3d(ctx0, d, n_embd_head, n_head_kv, n_tokens));
+                cb(Kcur, "Kcur_slider", il);
+            }
+            if (br_v) {
+                ggml_tensor * d = build_particle_slider_delta(ctx0, slider, *br_v, attn_inp);
+                Vcur = slider_apply(Vcur, ggml_reshape_3d(ctx0, d, n_embd_head, n_head_kv, n_tokens));
+                cb(Vcur, "Vcur_slider", il);
+            }
 
             // gate = wqkv_gate @ attn_inp (from pre-attn hidden state)
             ggml_tensor * gate = build_lora_mm(model.layers[il].wqkv_gate, attn_inp);
@@ -121,7 +215,13 @@ llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
             cur = ggml_mul(ctx0, cur, gate);
             cb(cur, "attn_gated", il);
 
+            ggml_tensor * o_inp = cur;  // gated attention output: the o branch's input, as in inkling2
+
             cur = build_lora_mm(model.layers[il].wo, cur);
+            if (br_o) {
+                cur = slider_apply(cur, build_particle_slider_delta(ctx0, slider, *br_o, o_inp));
+                cb(cur, "Ocur_slider", il);
+            }
             cb(cur, "attn_o_proj", il);
         }
 
